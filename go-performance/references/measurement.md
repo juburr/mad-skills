@@ -82,17 +82,24 @@ Reading `benchstat`:
 - Compare `allocs/op` and `B/op` as well as `sec/op`; allocation changes are deterministic and need fewer runs.
 - Keep both result files from the same machine, power state, and load. Do not compare numbers across machines.
 
-To compare two commits without rebuilding between runs, build both binaries and alternate them:
+To compare the working tree against another revision, build one test binary per revision and alternate them, so drift in machine load hits both sides equally. Build the base in a separate worktree so the working tree is never touched:
 
 ```bash
-git stash && go test -c -o old.test ./pkg && git stash pop
-go test -c -o new.test ./pkg
-for i in 1 2 3 4 5; do
+base=$(mktemp -d)
+git worktree add --detach "$base" main   # any base ref: a branch, tag, or commit
+out=$PWD
+(cd "$base" && go test -c -o "$out/old.test" ./pkg)
+go test -c -o new.test ./pkg             # current working tree, committed or not
+git worktree remove "$base"
+
+for i in 1 2 3 4 5 6 7 8 9 10; do
   ./old.test -test.run='^$' -test.bench=. -test.benchmem >> old.txt
   ./new.test -test.run='^$' -test.bench=. -test.benchmem >> new.txt
 done
 benchstat old.txt new.txt
 ```
+
+Delete `old.test`, `new.test`, and the result files afterwards so they are not committed.
 
 ## pprof
 

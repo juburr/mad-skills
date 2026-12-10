@@ -33,6 +33,7 @@ Keep the model the project already uses unless there is a measured reason to add
 - **Collect directly**: `par_iter().map(..).collect::<Vec<_>>()` preallocates and writes in place for indexed iterators.
 - **Thread count** defaults to `RAYON_NUM_THREADS`, else `std::thread::available_parallelism()`, which honors CPU affinity and cgroup quotas (containers). Memory-bandwidth-bound loops often peak below the core count.
 - **Do not block inside the pool**: I/O or lock waits in a Rayon job stall a worker thread. Rayon is for CPU work.
+- **Panics**: a panic inside `par_iter`/`join`/`scope` propagates to the caller, but one that escapes a detached `rayon::spawn` job aborts the process.
 - **`build_global()` succeeds at most once**, and fails if the global pool was already started implicitly by any earlier Rayon call. Libraries and tests must not call it; use a local pool:
 
 ```rust
@@ -103,16 +104,28 @@ A task that runs too long between `.await` points stalls every other task on tha
 Send CPU-heavy work to Rayon and await the result through a channel:
 
 ```rust
+use std::panic::{self, AssertUnwindSafe};
+
 async fn score_all(items: Vec<Item>) -> Vec<u64> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     rayon::spawn(move || {
         use rayon::prelude::*;
-        let out: Vec<u64> = items.par_iter().map(score).collect();
-        let _ = tx.send(out);                 // receiver may have been dropped (cancelled)
+        // A panic that escapes a `rayon::spawn` job aborts the whole process, so catch it here.
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            items.par_iter().map(score).collect::<Vec<u64>>()
+        }));
+        let _ = tx.send(result);              // receiver may have been dropped (cancelled)
     });
-    rx.await.expect("sender dropped without sending")
+    match rx.await.expect("rayon job dropped the sender") {
+        Ok(out) => out,
+        Err(payload) => panic::resume_unwind(payload),   // re-raise in this task only
+    }
 }
 ```
+
+- `rayon::spawn` jobs are detached: with no caller to unwind into, an escaping panic hits Rayon's default panic handler, which aborts the process. A Tokio task that panics only fails its own `JoinHandle`, so moving work to Rayon without the `catch_unwind` above silently removes per-request panic isolation. (`par_iter`, `join`, `scope`, and `install` are different: they propagate a panic to the calling thread.)
+- Return an error instead of calling `resume_unwind` when the caller should handle the failure as a value.
+- `catch_unwind` cannot help when the binary is built with `panic = "abort"`.
 
 Calling `par_iter()` directly inside an async function is wrong: it blocks the Tokio worker until the parallel job completes.
 

@@ -1,1008 +1,514 @@
-# Reference: Go Implementation Patterns and Evidence Artifacts
+# Go Implementation and Evidence Reference
 
-Detailed Go code patterns, evidence guidance, and configuration references for DISA STIG compliance. Each section is tagged with the STIG controls it satisfies.
+Use these patterns to review implementation and design evidence. They are not drop-in compliance guarantees. Adapt them to the service's Go version, router, streaming behavior, deployment boundary, and organization-defined policy, then test the deployed result.
 
-## TLS Configuration (STIG-Compliant)
+## Evidence by Layer
 
-**Controls:** V-206439, V-206440, SRG-APP-000014-API-000020, SRG-APP-000439-API-001010
+| Layer | Useful evidence | Common gap |
+|---|---|---|
+| Go application | Source at reviewed commit, route inventory, unit/integration tests, build metadata | Code exists but is not on every route or in the deployed artifact |
+| Gateway/edge | Exported listener, TLS, route, WAF, auth, and rate-limit policy | Screenshot without version, scope, or proof clients cannot bypass it |
+| Platform | Network policy, workload identity, secret/KMS policy, time sync, deployment manifest | Declared platform feature with no resource-specific configuration |
+| Identity provider | Issuer metadata, client/resource config, token/session policy, signing-key custody | Token sample without policy or negative validation tests |
+| Logging/SIEM | Event schema, representative records, pipeline config, retention, alerts | Application log exists but delivery/failure behavior is untested |
+| Runtime | TLS/protocol scan, route tests, negative auth tests, load/failure tests | Test targets a different environment or endpoint than the assessed system |
 
-### Full server configuration (TLS-App)
+Record the environment, artifact digest or commit, command/test, timestamp, and result for reproducibility. Redact evidence copies without removing fields needed to evaluate the control.
+
+## TLS and HTTP Protocols
+
+### Go TLS termination
+
+Use TLS 1.2 as the minimum when the Go process terminates TLS. Leave `MaxVersion` unset unless an approved policy requires otherwise so current Go releases can negotiate TLS 1.3.
 
 ```go
-import (
-    "crypto/tls"
-    "net/http"
-    "time"
-)
-
 func newServer(handler http.Handler) *http.Server {
     return &http.Server{
         Addr:    ":8443",
         Handler: handler,
         TLSConfig: &tls.Config{
-            // NIST SP 800-52 Rev 2: TLS 1.2 minimum; TLS 1.3 support required
             MinVersion: tls.VersionTLS12,
-
-            // NIST SP 800-52 Rev 2 required cipher suites (TLS 1.2)
-            // TLS 1.3 suites are not configurable in Go. In non-FIPS mode,
-            // Go also negotiates TLS_CHACHA20_POLY1305_SHA256 (not NIST-approved).
-            // Enable GODEBUG=fips140=on to restrict to approved suites only.
-            CipherSuites: []uint16{
-                tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-                tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-            },
-
-            // FIPS-approved NIST curves
-            CurvePreferences: []tls.CurveID{
-                tls.CurveP384,
-                tls.CurveP256,
-            },
         },
-        // Slowloris defense: ReadHeaderTimeout is critical
         ReadHeaderTimeout: 5 * time.Second,
-        ReadTimeout:       15 * time.Second,
-        WriteTimeout:      15 * time.Second,
         IdleTimeout:       60 * time.Second,
-        MaxHeaderBytes:    1 << 20, // 1 MB
+        MaxHeaderBytes:    1 << 20,
     }
 }
 ```
 
-### Outbound client TLS hardening
+Set `ReadTimeout`, `WriteTimeout`, and per-handler deadlines from actual request and response semantics. A global `WriteTimeout` can break gRPC streams, WebSockets, SSE, long polling, and large downloads. Document deliberate exceptions and apply other bounds.
 
-```go
-client := &http.Client{
-    Timeout: 30 * time.Second,
-    Transport: &http.Transport{
-        TLSClientConfig: &tls.Config{
-            MinVersion: tls.VersionTLS12,
-            // Never set InsecureSkipVerify: true in production
-        },
-        TLSHandshakeTimeout:   10 * time.Second,
-        ResponseHeaderTimeout: 10 * time.Second,
-    },
-}
-```
+Do not hardcode a TLS 1.2 cipher list merely to appear compliant:
 
-### FIPS TLS behavior
+- NIST SP 800-52 Rev. 2 allows multiple NIST-approved suites and no longer mandates one fixed subset.
+- Go does not expose configuration of TLS 1.3 cipher suites.
+- A static list reduces cryptographic agility and may silently exclude suites needed by the service certificate type.
+- In native Go FIPS mode, `crypto/tls` filters out protocol versions, cipher suites, signature algorithms, and key exchanges that are not approved by the module.
 
-When `GODEBUG=fips140=on` is set, `crypto/tls` automatically restricts to FIPS-approved cipher suites, protocol versions, signature algorithms, and key exchange mechanisms. The explicit cipher suite list above is defense-in-depth and documents intent for auditors.
+If policy mandates an explicit TLS 1.2 list, derive it from the current policy and certificate type, test interoperability, and verify the deployed listener with a TLS scanner.
 
-**Note**: `tls.Config.PreferServerCipherSuites` is deprecated and ignored by Go. Do not rely on it for compliance. Go automatically selects the best mutually supported cipher suite based on hardware and security properties.
+### TLS at a gateway or service mesh
 
-### Evidence artifacts for TLS
+Map every hop rather than treating “TLS terminated at the ingress” as complete evidence:
 
-- TLS configuration source code showing `MinVersion` and cipher suite settings
-- Gateway/LB TLS policy export (if TLS-Edge)
-- TLS scan results (e.g., `testssl.sh` or `sslyze` output) showing enabled/disabled versions and suites
-- Network diagram showing trust boundaries and TLS termination points
-- Proof that no plaintext listener is exposed beyond localhost
+1. External client to gateway.
+2. Gateway to service or sidecar.
+3. Sidecar to workload, if applicable.
+4. Service to downstream dependencies.
+5. Administrative and health/metrics paths.
 
----
+For any plaintext hop, document the protected boundary, why the selected benchmark permits it, network isolation, peer authentication, and the absence of a bypass path. “Internal network” alone is not sufficient evidence.
 
-## Trusted Proxy and Client IP Extraction
+### HTTP/2 and request smuggling
 
-**Controls:** V-206362 (log source of events), V-206363 (log client IP, not proxy IP), SRG-APP-000095-API-001795
+When the current Web Server SRG is in scope, verify HTTP/2 minimum and downgrade requirements at every exposed listener. Do not infer protocol support from source alone.
 
-```go
-import (
-    "net"
-    "net/http"
-    "strings"
-)
+Test at least:
 
-// trustedProxyCIDRs must contain ONLY the specific CIDRs of your
-// ingress controllers or load balancers — NOT broad RFC 1918 ranges.
-// Using broad ranges (e.g., 10.0.0.0/8) allows any host on the
-// private network to forge X-Forwarded-For and spoof client IPs,
-// defeating audit source-IP accuracy (V-206362, V-206363) and
-// IP-based rate limiting.
-//
-// Populate from deployment config (env vars, config file, or
-// service discovery) — these are examples only.
-var trustedProxyCIDRs []*net.IPNet
+- Negotiated protocol (`h2`, `h3`, or tailored exception).
+- Whether HTTP/1.x is accepted directly or through a downgrade path.
+- Conflicting `Content-Length` and `Transfer-Encoding` inputs.
+- Ambiguous absolute-form requests, malformed authority/Host, and duplicate framing headers.
+- Whether an edge and the Go server parse and normalize the same request boundaries.
+- Connection termination and audit behavior on parser/server exceptions.
 
-func init() {
-    // Replace with your actual ingress/gateway CIDRs
-    ingressCIDRs := []string{
-        "10.0.1.0/24",   // example: ingress controller subnet
-        "10.0.2.10/32",  // example: specific load balancer IP
-    }
-    for _, cidr := range ingressCIDRs {
-        _, network, err := net.ParseCIDR(cidr)
-        if err != nil {
-            panic("invalid trusted proxy CIDR: " + cidr)
-        }
-        trustedProxyCIDRs = append(trustedProxyCIDRs, network)
-    }
-}
+### Transport evidence
 
-func clientIP(r *http.Request) string {
-    host, _, err := net.SplitHostPort(r.RemoteAddr)
-    if err != nil {
-        return r.RemoteAddr
-    }
-    remoteIP := net.ParseIP(host)
-    if remoteIP == nil {
-        return host
-    }
+- Reviewed `tls.Config` or edge TLS policy.
+- Certificate type, chain, validity, and private-key custody.
+- Runtime protocol/cipher scan from the relevant network path.
+- Listener and network-policy inventory showing no bypass.
+- Negative tests for legacy protocols and direct backend access.
+- Evidence that FIPS mode applies to the deployed binary when required.
 
-    // Only trust X-Forwarded-For if the immediate sender is a trusted proxy
-    trusted := false
-    for _, cidr := range trustedProxyCIDRs {
-        if cidr.Contains(remoteIP) {
-            trusted = true
-            break
-        }
-    }
-    if !trusted {
-        return host
-    }
+## Native Go FIPS 140-3
 
-    // Walk X-Forwarded-For from right to left, skip trusted proxies
-    xff := r.Header.Get("X-Forwarded-For")
-    if xff == "" {
-        return host
-    }
-    parts := strings.Split(xff, ",")
-    for i := len(parts) - 1; i >= 0; i-- {
-        ip := strings.TrimSpace(parts[i])
-        parsed := net.ParseIP(ip)
-        if parsed == nil {
-            continue
-        }
-        isTrusted := false
-        for _, cidr := range trustedProxyCIDRs {
-            if cidr.Contains(parsed) {
-                isTrusted = true
-                break
-            }
-        }
-        if !isTrusted {
-            return ip
-        }
-    }
-    return host
-}
-```
-
----
-
-## Audit Logging
-
-**Controls:** V-206357, V-206360 (when), V-206361 (where), V-206362 (source), V-206363 (client IP behind proxy), V-206364 (outcome), V-206365 (identity), V-206366 (alert on log failure), V-222444, SRG-APP-000095-API-001745/1765/1775/1785/1795
-
-### Structured audit event
-
-```go
-type AuditEvent struct {
-    Timestamp   time.Time `json:"ts"`
-    RequestID   string    `json:"rid"`
-    Actor       string    `json:"actor"`
-    ActorType   string    `json:"actor_type"` // "user", "service", "apikey"
-    Action      string    `json:"action"`
-    Method      string    `json:"method"`
-    Path        string    `json:"path"`
-    Status      int       `json:"status"`
-    Success     bool      `json:"success"`
-    SourceIP    string    `json:"src_ip"`
-    Component   string    `json:"component"` // handler/module name
-    DurationMS  int64     `json:"dur_ms"`
-    ErrorClass  string    `json:"err_class,omitempty"`
-    TraceID     string    `json:"trace_id,omitempty"`
-}
-```
-
-### Request logging middleware
-
-```go
-func auditMiddleware(next http.Handler) http.Handler {
-    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        rid := r.Header.Get("X-Request-Id")
-        if rid == "" {
-            rid = generateRequestID() // use crypto/rand or UUID
-        }
-        ctx := context.WithValue(r.Context(), ctxKeyRequestID, rid)
-        r = r.WithContext(ctx)
-
-        start := time.Now()
-        rw := &statusWriter{ResponseWriter: w, status: 200}
-        next.ServeHTTP(rw, r)
-
-        ev := AuditEvent{
-            Timestamp:  start.UTC(),
-            RequestID:  rid,
-            Actor:      actorFromContext(ctx), // extracted by auth middleware
-            Method:     r.Method,
-            Path:       r.URL.Path,
-            Status:     rw.status,
-            Success:    rw.status < 400,
-            SourceIP:   clientIP(r),
-            DurationMS: time.Since(start).Milliseconds(),
-        }
-        emitAudit(ev)
-    })
-}
-
-type statusWriter struct {
-    http.ResponseWriter
-    status int
-}
-
-func (w *statusWriter) WriteHeader(code int) {
-    w.status = code
-    w.ResponseWriter.WriteHeader(code)
-}
-```
-
-### Header redaction (sensitive data protection)
-
-Use an allowlist — only copy headers known to be safe for logging. A denylist approach risks leaking secrets in custom or nonstandard headers.
-
-```go
-// safeHeaders returns only explicitly approved headers for audit logging.
-// Allowlist approach: headers not listed here are excluded entirely.
-// This prevents leaking secrets in custom auth headers (V-222444).
-var loggableHeaders = map[string]bool{
-    "accept":           true,
-    "accept-encoding":  true,
-    "accept-language":  true,
-    "cache-control":    true,
-    "content-length":   true,
-    "content-type":     true,
-    "host":             true,
-    "origin":           true,
-    "referer":          true,
-    "user-agent":       true,
-    "x-forwarded-for":  true,
-    "x-forwarded-proto": true,
-    "x-request-id":     true,
-}
-
-func safeHeaders(h http.Header) map[string][]string {
-    out := make(map[string][]string)
-    for k, v := range h {
-        if loggableHeaders[strings.ToLower(k)] {
-            out[k] = v
-        }
-    }
-    return out
-}
-```
-
-### Log protection requirements
-
-- Restrict log file access to privileged users only (V-206368).
-- Protect logs from unauthorized modification (V-206369).
-- Protect logs from unauthorized deletion (V-206370).
-- Back up logs to a separate system or media (V-206371).
-- Ship logs to a central SIEM/log aggregation system (V-206423).
-- Alert ISSO and SA when log storage reaches 75% capacity (V-206424).
-- Alert ISSO and SA on logging processing failures (V-206366).
-- Evidence: SIEM integration configuration, log pipeline architecture, access control policies, alert configurations.
-
----
-
-## Error Handling
-
-**Controls:** V-222585, V-222600, SRG-APP-000266-API-000535, V-206413
-
-### Central error response pattern
-
-```go
-type apiError struct {
-    Status  int    // HTTP status code
-    Code    string // stable error code for clients
-    Message string // safe for external consumption
-    Err     error  // internal only, never sent to client
-}
-
-func writeError(w http.ResponseWriter, r *http.Request, e apiError) {
-    rid, _ := r.Context().Value(ctxKeyRequestID).(string)
-
-    // Internal log: full detail with correlation ID
-    slog.Error("request error",
-        "rid", rid,
-        "code", e.Code,
-        "status", e.Status,
-        "err", e.Err,
-    )
-
-    // Client response: generic, no internals
-    w.Header().Set("Content-Type", "application/json")
-    w.WriteHeader(e.Status)
-    json.NewEncoder(w).Encode(map[string]any{
-        "error": map[string]any{
-            "code":       e.Code,
-            "message":    e.Message,
-            "request_id": rid,
-        },
-    })
-}
-```
-
-### Fail-secure startup pattern
-
-```go
-func main() {
-    // Fail closed: if security preconditions are not met, do not start serving
-    if err := loadTLSCerts(); err != nil {
-        log.Fatalf("TLS cert load failed: %v", err)
-    }
-    if err := initPolicyEngine(); err != nil {
-        log.Fatalf("policy engine init failed: %v", err)
-    }
-    if err := verifyFIPSMode(); err != nil {
-        log.Fatalf("FIPS verification failed: %v", err)
-    }
-
-    // Only start accepting traffic after all checks pass
-    srv := newServer(handler)
-    log.Fatal(srv.ListenAndServeTLS(certFile, keyFile))
-}
-
-func verifyFIPSMode() error {
-    if os.Getenv("REQUIRE_FIPS") == "true" {
-        if !fips140.Enabled() {
-            return fmt.Errorf("FIPS mode required but not enabled")
-        }
-    }
-    return nil
-}
-```
-
----
-
-## Session Management
-
-**Controls:** V-206352, V-206398, V-206414, V-206415, V-206431, V-222577, V-222581, V-222582, V-222603
-
-### Cookie configuration
-
-```go
-func setSessionCookie(w http.ResponseWriter, sessionID string) {
-    http.SetCookie(w, &http.Cookie{
-        Name:     "sid",
-        Value:    sessionID,                // server-generated only
-        Path:     "/",
-        Secure:   true,                     // require HTTPS (V-206435)
-        HttpOnly: true,                     // prevent script access (V-206438)
-        SameSite: http.SameSiteLaxMode,     // CSRF mitigation
-        MaxAge:   28800,                    // 8 hours absolute max (V-206414)
-    })
-}
-```
-
-### Session ID generation
-
-```go
-import "crypto/rand"
-
-func generateSessionID() (string, error) {
-    b := make([]byte, 32) // 256-bit entropy (V-206431)
-    if _, err := rand.Read(b); err != nil {
-        return "", fmt.Errorf("session ID generation failed: %w", err)
-    }
-    return base64.RawURLEncoding.EncodeToString(b), nil
-}
-```
-
-### Session lifecycle checklist
-
-- Generate session IDs server-side with `crypto/rand`. Never accept client-provided IDs (V-206398).
-- Rotate session ID on successful authentication (V-222582).
-- Invalidate session on logout. Clear server-side session state (V-222578).
-- Enforce absolute timeout of 8 hours or less (V-206414).
-- Enforce inactivity timeout (V-206415). Typical: 5-20 minutes depending on risk level.
-- Never embed session IDs in URLs (V-222581).
-- Never log session IDs (V-222577, V-222444).
-
----
-
-## Input Validation
-
-**Controls:** SRG-APP-000447-API-001030/1035, V-222604, V-222605, V-206411
-
-### Validation helpers
-
-```go
-import (
-    "fmt"
-    "regexp"
-    "strconv"
-)
-
-// Enforce integer within bounds
-func requireIntRange(name, v string, min, max int) (int, error) {
-    n, err := strconv.Atoi(v)
-    if err != nil || n < min || n > max {
-        return 0, fmt.Errorf("%s: must be integer between %d and %d", name, min, max)
-    }
-    return n, nil
-}
-
-// Enforce safe identifier pattern
-var safeIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
-
-func requireSafeID(name, v string) error {
-    if !safeIDPattern.MatchString(v) {
-        return fmt.Errorf("%s: invalid identifier", name)
-    }
-    return nil
-}
-
-// Request body size limit
-func limitBody(next http.Handler, maxBytes int64) http.Handler {
-    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-        next.ServeHTTP(w, r)
-    })
-}
-```
-
-### Parameterized queries (SQL injection prevention)
-
-```go
-// PostgreSQL with positional parameters
-row := db.QueryRowContext(ctx,
-    `SELECT email FROM users WHERE id = $1 AND tenant_id = $2`,
-    userID, tenantID,
-)
-
-// MySQL with ? placeholders
-rows, err := db.QueryContext(ctx,
-    `SELECT name FROM items WHERE category = ? AND status = ? LIMIT ?`,
-    category, "active", pageSize,
-)
-```
-
-**Code review flags for SQL injection:**
-- `fmt.Sprintf` or `+` concatenation building SQL strings
-- `gorm.Raw()` or `sqlx.Get` with hand-built query strings
-- Dynamic table/column names from user input (use allowlists)
-
-### Command injection prevention
-
-```go
-// If external tool execution is required, use fixed binary + strict args
-cmd := exec.CommandContext(ctx, "/usr/bin/safe-tool", "--mode", "status")
-cmd.Env = []string{"PATH=/usr/bin"} // control environment
-out, err := cmd.CombinedOutput()
-```
-
-Never pass user input to `sh -c`, `bash -c`, or `cmd.exe /C`. Never construct the executable path from user input.
-
----
-
-## Rate Limiting
-
-**Controls:** SRG-APP-000247-API-000520/000870, SRG-APP-000095-API-001750
-
-### Token bucket middleware
-
-```go
-import (
-    "math"
-    "net/http"
-    "sync"
-    "time"
-)
-
-// WARNING: This in-memory limiter is a developer reference only.
-// In multi-replica deployments (Kubernetes, etc.), in-memory limiters
-// do not enforce policy globally across instances.
-// For production compliance, enforce rate limiting at the API gateway
-// or use a shared store (Redis, Envoy, etc.).
-type rateLimiter struct {
-    mu         sync.Mutex
-    buckets    map[string]*bucket
-    rate       float64
-    burst      float64
-    maxBuckets int // cap to prevent memory exhaustion from high-cardinality keys
-}
-
-type bucket struct {
-    tokens float64
-    last   time.Time
-}
-
-func newRateLimiter(ratePerSec, burst float64, maxBuckets int) *rateLimiter {
-    return &rateLimiter{
-        buckets:    make(map[string]*bucket),
-        rate:       ratePerSec,
-        burst:      burst,
-        maxBuckets: maxBuckets,
-    }
-}
-
-// evictStalest removes the bucket with the oldest last-access time.
-// Called under lock when bucket count reaches maxBuckets.
-func (rl *rateLimiter) evictStalest() {
-    var oldestKey string
-    var oldestTime time.Time
-    first := true
-    for k, b := range rl.buckets {
-        if first || b.last.Before(oldestTime) {
-            oldestKey = k
-            oldestTime = b.last
-            first = false
-        }
-    }
-    if !first {
-        delete(rl.buckets, oldestKey)
-    }
-}
-
-func (rl *rateLimiter) allow(key string) bool {
-    rl.mu.Lock()
-    defer rl.mu.Unlock()
-
-    if rl.buckets == nil {
-        rl.buckets = make(map[string]*bucket)
-    }
-
-    b, ok := rl.buckets[key]
-    if !ok {
-        if rl.maxBuckets > 0 && len(rl.buckets) >= rl.maxBuckets {
-            rl.evictStalest()
-        }
-        b = &bucket{tokens: rl.burst, last: time.Now()}
-        rl.buckets[key] = b
-    }
-
-    now := time.Now()
-    elapsed := now.Sub(b.last).Seconds()
-    b.last = now
-    b.tokens = math.Min(rl.burst, b.tokens+elapsed*rl.rate)
-
-    if b.tokens < 1 {
-        return false
-    }
-    b.tokens--
-    return true
-}
-
-func (rl *rateLimiter) middleware(keyFunc func(*http.Request) string) func(http.Handler) http.Handler {
-    return func(next http.Handler) http.Handler {
-        return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-            key := keyFunc(r)
-            if !rl.allow(key) {
-                // Emit audit event for rate-limit enforcement (API SRG requirement)
-                emitRateLimitEvent(r, key)
-                http.Error(w, `{"error":{"code":"rate_limited","message":"too many requests"}}`,
-                    http.StatusTooManyRequests)
-                return
-            }
-            next.ServeHTTP(w, r)
-        })
-    }
-}
-```
-
-**Client identification strategies** (choose one consistently per API SRG):
-- API key ID (hashed, not the raw key)
-- Token subject (`sub` claim)
-- Client IP (only when identity-based identification is not available)
-
----
-
-## Token Validation
-
-**Controls:** SRG-APP-000400-API-000850/855/860/865, SRG-APP-000441-API-001020, V-222530
-
-### JWT validation checklist
-
-```go
-// Claims embeds RegisteredClaims for standard field validation.
-type Claims struct {
-    jwt.RegisteredClaims
-    Scope string `json:"scope"`
-}
-
-func (c *Claims) HasScope(required string) bool {
-    for _, s := range strings.Fields(c.Scope) {
-        if s == required {
-            return true
-        }
-    }
-    return false
-}
-
-// keyFunc returns the public key for signature verification.
-// In production, load keys from a JWKS endpoint and cache them.
-func keyFunc(token *jwt.Token) (any, error) {
-    // Verify signing method matches expectations (defense-in-depth
-    // alongside WithValidMethods)
-    switch token.Method.Alg() {
-    case "RS256":
-        return rsaPublicKey, nil
-    case "ES256":
-        return ecdsaPublicKey, nil
-    default:
-        return nil, fmt.Errorf("unexpected signing method: %s", token.Method.Alg())
-    }
-}
-
-func validateToken(r *http.Request) (*Claims, error) {
-    tokenStr := extractBearerToken(r)
-    if tokenStr == "" {
-        return nil, errors.New("missing bearer token")
-    }
-
-    // ParseWithClaims: second arg is a claims instance for typed
-    // deserialization; third arg is the keyfunc for signature
-    // verification; remaining args are parser options.
-    token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, keyFunc,
-        jwt.WithValidMethods([]string{"RS256", "ES256"}),
-        jwt.WithIssuer(expectedIssuer),
-        jwt.WithAudience(thisAPIAudience),
-        jwt.WithExpirationRequired(),
-    )
-    if err != nil {
-        return nil, fmt.Errorf("token validation failed: %w", err)
-    }
-
-    claims, ok := token.Claims.(*Claims)
-    if !ok {
-        return nil, errors.New("unexpected claims type")
-    }
-
-    // Enforce max token age if organizational policy requires it
-    if claims.IssuedAt != nil {
-        age := time.Since(claims.IssuedAt.Time)
-        if age > maxTokenAge {
-            return nil, errors.New("token exceeds maximum age")
-        }
-    }
-
-    return claims, nil
-}
-```
-
-**Anti-replay for privileged flows (V-222530):**
-- Use short-lived tokens for privileged sessions
-- Implement refresh token rotation (single-use refresh tokens)
-- Include nonce/jti claim and track used values for sensitive operations
-- Use idempotency keys for state-changing privileged operations
-
----
-
-## API Key Management
-
-**Controls:** SRG-APP-000224-API-000475, SRG-APP-000231-API-000490, SRG-APP-000915-API-001610
-
-### Key generation (CSPRNG)
-
-```go
-import "crypto/rand"
-
-func generateAPIKey() (keyID, rawKey string, err error) {
-    // Key ID: short, loggable identifier
-    idBytes := make([]byte, 8)
-    if _, err := rand.Read(idBytes); err != nil {
-        return "", "", err
-    }
-    keyID = hex.EncodeToString(idBytes)
-
-    // Raw key: high entropy, given to client once
-    keyBytes := make([]byte, 32) // 256-bit
-    if _, err := rand.Read(keyBytes); err != nil {
-        return "", "", err
-    }
-    rawKey = base64.RawURLEncoding.EncodeToString(keyBytes)
-
-    return keyID, rawKey, nil
-}
-```
-
-### Key storage (hashed only)
-
-```go
-import "crypto/sha256"
-
-type StoredKey struct {
-    KeyID      string    `json:"key_id"`
-    KeyHash    []byte    `json:"key_hash"`    // SHA-256 of raw key
-    Scopes     []string  `json:"scopes"`      // allowed operations
-    AllowedIPs []string  `json:"allowed_ips"` // IP restrictions
-    ExpiresAt  time.Time `json:"expires_at"`
-    RevokedAt  *time.Time `json:"revoked_at,omitempty"`
-}
-
-func hashKey(rawKey string) []byte {
-    h := sha256.Sum256([]byte(rawKey))
-    return h[:]
-}
-```
-
----
-
-## CORS Configuration
-
-**Controls:** SRG-APP-000251-API-000525
-
-```go
-func corsMiddleware(allowedOrigins map[string]bool) func(http.Handler) http.Handler {
-    return func(next http.Handler) http.Handler {
-        return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-            origin := r.Header.Get("Origin")
-            if origin != "" && allowedOrigins[origin] {
-                w.Header().Set("Access-Control-Allow-Origin", origin)
-                w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-                w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-                w.Header().Set("Access-Control-Max-Age", "86400")
-                w.Header().Set("Access-Control-Allow-Credentials", "true")
-                w.Header().Set("Vary", "Origin")
-            }
-            if r.Method == http.MethodOptions {
-                w.WriteHeader(http.StatusNoContent)
-                return
-            }
-            next.ServeHTTP(w, r)
-        })
-    }
-}
-```
-
-**Configuration per environment:**
-```go
-var corsOrigins = map[string]map[string]bool{
-    "production":  {"https://app.example.mil": true},
-    "staging":     {"https://staging.example.mil": true},
-    "development": {"http://localhost:3000": true},
-}
-```
-
----
-
-## HTTP Security Headers
-
-**Controls:** V-206439 (HSTS), V-206413 (information leakage), general hardening
-
-```go
-func securityHeaders(next http.Handler) http.Handler {
-    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        // HSTS: enforce HTTPS with 2-year max-age
-        w.Header().Set("Strict-Transport-Security",
-            "max-age=63072000; includeSubDomains; preload")
-
-        // Prevent MIME-type sniffing
-        w.Header().Set("X-Content-Type-Options", "nosniff")
-
-        // Prevent clickjacking
-        w.Header().Set("X-Frame-Options", "DENY")
-
-        // Content Security Policy (adjust per application needs)
-        w.Header().Set("Content-Security-Policy",
-            "default-src 'self'; frame-ancestors 'none'")
-
-        // Referrer policy
-        w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-
-        // Disable caching for sensitive API responses
-        w.Header().Set("Cache-Control", "no-store")
-
-        // Permissions policy
-        w.Header().Set("Permissions-Policy",
-            "geolocation=(), camera=(), microphone=()")
-
-        next.ServeHTTP(w, r)
-    })
-}
-```
-
-These headers may be set at the application level or at an upstream proxy/ingress. Verify the deployment architecture before flagging their absence in Go code.
-
----
-
-## FIPS Configuration Walkthrough
-
-**Controls:** SRG-APP-000224-API-000475, SRG-APP-000630-API-001375
-
-### Step 1: Verify Go version
+Go 1.24 introduced the native Go Cryptographic Module. Build-time module selection and runtime approved mode are distinct:
 
 ```bash
-go version  # must be Go 1.24 or later
+# Select the latest CMVP-certified module known to this Go toolchain.
+GOFIPS140=certified go build -trimpath -o myapp .
 ```
 
-### Step 2: Build with FIPS module
-
-```bash
-GOFIPS140=v1.0.0 go build -o myapp .
-```
-
-### Step 3: Enable FIPS at runtime
-
-Option A: environment variable
-```bash
-GODEBUG=fips140=on ./myapp
-```
-
-Option B: pin in `go.mod`
-```
-go 1.24
-godebug fips140=on
-```
-
-### Step 4: Verify FIPS is active
+At startup, record both approved-mode state and the linked module version without exposing sensitive configuration:
 
 ```go
 import "crypto/fips140"
 
-func init() {
-    if !fips140.Enabled() {
-        panic("FIPS 140-3 mode is not enabled")
+func verifyFIPS(required bool) error {
+    if required && !fips140.Enabled() {
+        return errors.New("FIPS 140-3 approved mode is required")
     }
+    slog.Info("cryptographic module state",
+        "fips_enabled", fips140.Enabled(),
+        "module_version", fips140.Version(),
+    )
+    return nil
 }
 ```
 
-### Step 5: Collect evidence
+Review rules:
 
-- Build logs showing `GOFIPS140=v1.0.0`
-- Runtime logs showing FIPS mode enabled
-- Go version used (`go version`)
-- CMVP validation status reference (CAVP certificate A6650, check NIST MIP for current CMVP status)
+- Prefer `GOFIPS140=certified` or an explicitly approved frozen module version at build time. Record which version the alias resolved to.
+- `GODEBUG=fips140=on` can enable approved mode at runtime but does not, by itself, select a frozen CMVP-certified module at build time.
+- `GODEBUG=fips140=only` is a best-effort testing and assessment mode. Current Go documentation says it is not intended for production and may panic, return errors, and produce false positives or negatives.
+- A successful `fips140.Enabled()` check proves mode state, not end-to-end system compliance.
+- Confirm that the module certificate is active and that the deployed OS, architecture, and environment are covered by its Security Policy.
+- Inventory third-party, cgo, HSM, database-driver, TLS-terminator, and sidecar cryptography. Native Go mode does not validate crypto outside the Go Cryptographic Module.
+- Do not confuse CAVP algorithm certificates with a CMVP module validation certificate.
+- Do not cite the API token-signature rule as a generic TLS or hashing requirement. Apply it only to the token-issuance boundary described by the rule.
 
-### Platform support
+Minimum FIPS evidence:
 
-FIPS mode (`GODEBUG=fips140=on/only`) is not supported on all platforms. Unsupported platforms: OpenBSD, WebAssembly, AIX, 32-bit Windows. Verify your target GOOS/GOARCH is supported before relying on Go FIPS mode.
+| Evidence | What it establishes |
+|---|---|
+| Exact Go toolchain and build command | Which selection mechanism was available and requested |
+| `crypto/fips140.Version()` from the deployed artifact | Linked Go Cryptographic Module version |
+| `crypto/fips140.Enabled()` from the deployed artifact | Approved mode active at runtime |
+| Current CMVP certificate and Security Policy | Validation status, caveats, and covered operating environments |
+| Artifact digest and provenance | The tested binary is the promoted binary |
+| Runtime TLS/crypto tests | Actual negotiated behavior |
+| Crypto inventory | No unassessed crypto path sits outside the claimed boundary |
 
-### FIPS mode effects on crypto/tls
+## Mutual TLS and DoD PKI
 
-When FIPS mode is enabled, `crypto/tls` automatically:
-- Restricts to TLS 1.2 and 1.3 only
-- Restricts to FIPS-approved cipher suites (AES-GCM with ECDHE; excludes ChaCha20-Poly1305)
-- Restricts to FIPS-approved signature algorithms
-- Restricts to FIPS-approved curves (P-256, P-384)
-- Uses NIST SP 800-90A DRBG for randomness
-
-### Minimal FIPS evidence checklist
-
-- Build command showing `GOFIPS140=v1.0.0`
-- Runtime `GODEBUG=fips140=on` or `fips140=only`
-- Programmatic `fips140.Enabled()` log at startup
-- TLS scan (testssl.sh/sslyze) showing only FIPS-approved protocol versions and cipher suites
-- Go version (`go version`) confirming 1.24+
-- CMVP validation status reference (CAVP certificate A6650)
-
----
-
-## Mutual TLS / Client Certificate Authentication
-
-**Controls:** SRG-APP-000033-API-000070 (approved authorizations), SRG-APP-000148-API-000255 (enterprise ICAM)
-
-### Server-side mTLS configuration
+A minimal server-side mTLS configuration verifies a presented chain against configured roots:
 
 ```go
-import (
-    "crypto/tls"
-    "crypto/x509"
-    "os"
-)
-
-func newMTLSServer(handler http.Handler, clientCACertFile string) (*http.Server, error) {
-    caCert, err := os.ReadFile(clientCACertFile)
-    if err != nil {
-        return nil, fmt.Errorf("read client CA cert: %w", err)
-    }
-    caPool := x509.NewCertPool()
-    if !caPool.AppendCertsFromPEM(caCert) {
-        return nil, fmt.Errorf("failed to parse client CA cert")
-    }
-
+func newMTLSServer(handler http.Handler, clientRoots *x509.CertPool) *http.Server {
     return &http.Server{
         Addr:    ":8443",
         Handler: handler,
         TLSConfig: &tls.Config{
             MinVersion: tls.VersionTLS12,
             ClientAuth: tls.RequireAndVerifyClientCert,
-            ClientCAs:  caPool,
+            ClientCAs:  clientRoots,
         },
         ReadHeaderTimeout: 5 * time.Second,
-    }, nil
-}
-```
-
-### Extracting client identity from certificate
-
-```go
-func clientIdentity(r *http.Request) (string, error) {
-    if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-        return "", errors.New("no client certificate presented")
     }
-    cert := r.TLS.PeerCertificates[0]
-    // Map Subject DN or SAN to application principal
-    // Log the principal identity, not the raw certificate serial
-    return cert.Subject.CommonName, nil
 }
 ```
 
-### Edge-terminated mTLS
+This is incomplete for many DoD PKI assessments. Go's normal chain verification does not automatically prove the required CRL or OCSP status checks. Verify one of these designs:
 
-When mTLS is terminated at the gateway (common with CAC/PIV), the Go service receives client identity in forwarded headers. Trust these headers only from known proxy CIDRs (see Trusted Proxy section).
+- A gateway validates chain, EKU, policy, trust anchor, and revocation before forwarding an authenticated identity over an authenticated protected hop.
+- The Go service implements an approved, tested certificate-status mechanism and fails closed according to policy.
 
----
+Map identity from organization-approved SAN fields or certificate policy, not blindly from `Subject.CommonName`. Check uniqueness, normalization, issuer binding, EKU, certificate policy OIDs, expiration, revocation, and authorization mapping.
 
-## HTTP Method Enforcement
+For edge-terminated mTLS, require all of the following:
+
+- The service authenticates the gateway or sidecar, preferably with mTLS/workload identity.
+- Network policy prevents direct untrusted access.
+- The gateway strips client-supplied identity headers and writes its own canonical value.
+- The service accepts those headers only from the authenticated gateway path.
+- Audit records retain both the end-user/workload identity and the forwarding component.
+
+## Forwarded Headers and Client Address
+
+Never trust `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Proto`, or forwarded identity headers solely because they are present.
+
+Establish and test a single proxy contract:
+
+1. Enumerate exact proxy addresses or narrowly scoped CIDRs; broad private ranges are not a trust policy.
+2. Require the edge to remove untrusted forwarded headers before appending canonical values.
+3. Accept forwarded data only when `RemoteAddr` is an expected proxy on an authenticated/protected path.
+4. Parse the address chain strictly. On malformed or overlong input, fall back to the immediate peer or reject according to policy.
+5. Walk from the nearest hop toward the client and stop at the first untrusted address.
+6. Cap hop count and header length.
+7. Use the same derived client identity for audit and rate limiting, or document why they differ.
+8. Test spoofed, malformed, duplicated, IPv4, IPv6, and multiple-proxy cases.
+
+Do not log raw forwarded headers as “safe” metadata. They are attacker-controlled until validated and may contain personal data, control characters, or high-cardinality content.
+
+## Route Authorization
+
+Build a route matrix from the deployed router, not only from design documentation:
+
+| Route data | Review question |
+|---|---|
+| Method and route template | Is the operation necessary and documented? |
+| Authentication mechanism | Is authentication applied by default? |
+| Coarse permission | Is the required role/scope enforced? |
+| Resource authorization | Can the actor access this tenant/object instance? |
+| Privileged flag | Is step-up/recent authentication required? |
+| Public exception | Is the exception explicit, minimal, and tested? |
+| Audit action | Does a stable event name record the decision and outcome? |
+
+Prefer a router/middleware structure that protects a subtree by default and explicitly mounts public routes. Tests should enumerate registered routes and fail when a new route lacks a declared access policy.
+
+Fail closed when token parsing, key lookup, policy lookup, tenant resolution, or authorization dependencies fail. Distinguish authentication (`401`) from authenticated-but-forbidden (`403`) without leaking policy internals.
+
+## JWT and OAuth 2.0 Access Tokens
+
+The following `github.com/golang-jwt/jwt/v5` shape illustrates parser options, not JWKS retrieval or a complete authorization design:
 
 ```go
-func methodAllowlist(allowed map[string]http.Handler) http.Handler {
-    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        handler, ok := allowed[r.Method]
-        if !ok {
-            w.Header().Set("Allow", joinKeys(allowed))
-            http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-            return
+type Claims struct {
+    jwt.RegisteredClaims
+    Scope string `json:"scope"`
+}
+
+func validateAccessToken(raw string, keyFunc jwt.Keyfunc) (*Claims, error) {
+    claims := new(Claims)
+    token, err := jwt.ParseWithClaims(raw, claims, keyFunc,
+        jwt.WithValidMethods([]string{"RS256", "ES256"}),
+        jwt.WithIssuer(expectedIssuer),
+        jwt.WithAudience(expectedAudience),
+        jwt.WithExpirationRequired(),
+        jwt.WithIssuedAt(),
+        jwt.WithLeeway(allowedClockSkew),
+    )
+    if err != nil || !token.Valid {
+        return nil, errors.New("invalid access token")
+    }
+
+    if maxTokenAge > 0 {
+        if claims.IssuedAt == nil {
+            return nil, errors.New("access token is missing iat")
         }
-        handler.ServeHTTP(w, r)
+        age := time.Since(claims.IssuedAt.Time)
+        if age < -allowedClockSkew || age > maxTokenAge+allowedClockSkew {
+            return nil, errors.New("access token age is outside policy")
+        }
+    }
+    return claims, nil
+}
+```
+
+Review the complete token profile:
+
+- Allowlist algorithms and bind each verification key to one expected algorithm/key type.
+- Bind JWKS keys to the configured issuer. Do not follow token-supplied `jku` or `x5u` URLs.
+- Select `kid` only within the trusted issuer's key set; bound cache size, refresh, and stale-key behavior.
+- Require issuer, audience, expiration, and any policy-required subject, issuance time, not-before, authorized-party/client, or token-type claims.
+- Reject ID tokens, refresh tokens, or tokens for another API when an access token is required.
+- Use mutually exclusive validation rules or explicit `typ` values when one issuer produces multiple token kinds.
+- Define clock skew narrowly and test exact boundary behavior.
+- Enforce object/tenant authorization after token validation; a valid token is not an authorization decision.
+- Fail closed when keys or policy are unavailable unless an approved bounded stale-cache policy applies.
+- Never log or return the raw token.
+
+For privileged/replay-sensitive operations, assess short lifetimes, recent authentication, sender-constrained tokens where available, nonce or transaction binding, refresh-token rotation/reuse detection, and idempotency separately. A `jti` claim alone does not prevent replay unless the application tracks or binds it.
+
+## API Key Lifecycle
+
+Generate independent high-entropy secret material and a non-secret identifier. A useful presented format is `identifier.secret`, allowing lookup without storing or logging the secret.
+
+For server-generated 256-bit random secrets, a SHA-256 verifier is resistant to practical offline guessing; an HMAC-SHA-256 verifier with a separately protected server pepper also limits the impact of a database-only compromise. Follow the approved cryptographic and key-management design for the system. Do not apply password-hashing advice to a full-entropy machine key without considering the actual threat model.
+
+Required lifecycle checks:
+
+- Generate with `crypto/rand` and fail if randomness fails.
+- Display the secret once; never persist plaintext in logs, events, traces, tickets, or analytics.
+- Store a verifier and non-secret key ID; compare verifiers with `hmac.Equal` or `subtle.ConstantTimeCompare`.
+- Scope by client, environment, operation/method, and any approved network restriction.
+- Record creation, owner, expiry, last use, rotation, revocation, and status without recording the secret.
+- Support overlapping keys for controlled rotation and immediate revocation.
+- Test revoked, expired, wrong-environment, wrong-scope, and malformed keys.
+- Rate-limit failed validation without creating an account-enumeration oracle.
+- In FIPS scope, prove the RNG and verifier/encryption operation are inside an approved validated module.
+
+## Audit Events and Redaction
+
+### Event schema
+
+Define stable, bounded fields. A representative schema is:
+
+```go
+type AuditEvent struct {
+    Time       time.Time `json:"time"`
+    EventType  string    `json:"event_type"`
+    Action     string    `json:"action"`
+    Service    string    `json:"service"`
+    Component  string    `json:"component"`
+    Route      string    `json:"route"`
+    Method     string    `json:"method"`
+    ActorID    string    `json:"actor_id"`
+    ActorType  string    `json:"actor_type"`
+    SourceIP   string    `json:"source_ip"`
+    Outcome    string    `json:"outcome"`
+    Status     int       `json:"status"`
+    RequestID  string    `json:"request_id"`
+    DurationMS int64     `json:"duration_ms"`
+    ErrorClass string    `json:"error_class,omitempty"`
+}
+```
+
+Populate route templates or operation names rather than raw paths containing user identifiers. Generate a trusted correlation ID or strictly validate and bound an inbound ID; preserve an untrusted external ID in a separately labeled field if needed.
+
+An HTTP response recorder must correctly capture implicit `200` writes, ignore duplicate `WriteHeader` status changes, and preserve interfaces needed by streaming, flushing, hijacking, and protocol upgrades. Prefer a well-tested framework wrapper over a minimal example that changes handler behavior. Place panic recovery and audit middleware so failures still produce an audit outcome.
+
+### Never log by default
+
+- `Authorization`, `Proxy-Authorization`, cookies, session IDs, bearer tokens, refresh tokens, or API key secrets.
+- Passwords, PINs, private keys, client secrets, raw certificate private material, or secret-store values.
+- Raw request/response bodies.
+- Arbitrary headers, query strings, or URLs.
+- Full internal errors that may contain SQL, paths, credentials, payload fragments, or personal data.
+
+Use an allowlist of semantic fields, then cap length, normalize control characters, and apply field-specific redaction. `Referer`, `Origin`, `User-Agent`, `Host`, and forwarded headers are not inherently safe.
+
+### Pipeline evidence
+
+Prove more than successful local serialization:
+
+- Required events are emitted on success, denial, error, startup/shutdown, privilege use, and throttling.
+- The application handles sink backpressure without silently dropping required records.
+- Delivery to the central repository is observable and correlated.
+- Audit-processing failure and storage-threshold alerts reach named roles.
+- Access, immutability, retention, backup, and time synchronization are configured.
+- Redaction tests use adversarial tokens, headers, multiline input, and oversized fields.
+
+## Input, SQL, Commands, and Safe Errors
+
+### Bound and strictly decode bodies
+
+```go
+func decodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
+    r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+    dec := json.NewDecoder(r.Body)
+    dec.DisallowUnknownFields()
+
+    if err := dec.Decode(dst); err != nil {
+        return fmt.Errorf("decode request: %w", err)
+    }
+    var extra any
+    if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+        return errors.New("request must contain one JSON value")
+    }
+    return nil
+}
+```
+
+Also validate media type, required fields, Unicode/normalization policy, collection counts, string lengths, numeric bounds, semantic relationships, and authorization-relevant canonical form. Decode and normalize before authorization, but retain enough raw context for safe rejection and investigation without logging secrets.
+
+### SQL
+
+Parameterize values:
+
+```go
+row := db.QueryRowContext(ctx,
+    `SELECT email FROM users WHERE id = $1 AND tenant_id = $2`,
+    userID, tenantID,
+)
+```
+
+Placeholders do not parameterize table names, column names, sort direction, or SQL fragments. Map those from a fixed allowlist. Review ORM raw-query and expression APIs as carefully as `database/sql`.
+
+### Local and remote commands
+
+Avoid command execution for request-driven behavior. If required:
+
+- Use a fixed absolute executable or an authenticated remote-command API.
+- Map request choices to a fixed operation and fixed argument schema.
+- Never invoke `sh -c`, `bash -c`, or `cmd.exe /C` with request-derived text.
+- Set a minimal environment and working directory.
+- Apply context deadlines, output limits, privilege separation, and concurrency bounds.
+- Authenticate and authorize the caller and target independently.
+- Audit the approved operation name and outcome, not secret arguments or raw output.
+
+`exec.Command` does not invoke a shell, but the target program can still interpret malicious option values, filenames, configuration, environment variables, or response files.
+
+### Safe error contract
+
+Return a stable public code, generic message, and correlation ID. Keep internal diagnostic details in a separately protected channel, and sanitize errors before logging because upstream error strings can contain secrets.
+
+Test errors from parsers, databases, policy engines, IdPs, TLS, caches, and panics. Client responses must not expose stack traces, SQL, filesystem paths, module versions, private identifiers, or raw dependency responses.
+
+## Cookie Sessions, CSRF, and CORS
+
+### Cookie shape
+
+```go
+func setSessionCookie(w http.ResponseWriter, sessionID string, ttl time.Duration) {
+    http.SetCookie(w, &http.Cookie{
+        Name:     "__Host-session",
+        Value:    sessionID,
+        Path:     "/",
+        Secure:   true,
+        HttpOnly: true,
+        SameSite: http.SameSiteLaxMode,
+        MaxAge:   int(ttl.Seconds()),
     })
 }
-
-func joinKeys(m map[string]http.Handler) string {
-    keys := make([]string, 0, len(m))
-    for k := range m {
-        keys = append(keys, k)
-    }
-    return strings.Join(keys, ", ")
-}
 ```
 
----
+The `__Host-` prefix requires `Secure`, `Path=/`, and no `Domain` attribute in supporting browsers. Tailor `SameSite` to the actual flow; `SameSite=None` requires `Secure` and usually requires a separate CSRF defense.
 
-## Host Header Validation
+Cookie expiry is not server-side invalidation. Store server-side expiry/revocation state, enforce absolute and inactivity timeouts, rotate the ID on authentication and privilege change, and reject a replayed ID after logout.
 
-```go
-// trustedHosts is populated from deployment configuration.
-// Never trust r.Host directly for building external-facing URLs.
-var trustedHosts map[string]bool
+Generate at least 256 bits with `crypto/rand`, encode with base64url, and never accept a client-chosen identifier. In FIPS scope, prove that the deployed random source is within the validated module.
 
-func requireTrustedHost(next http.Handler) http.Handler {
-    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        host := r.Host
-        if h, _, err := net.SplitHostPort(host); err == nil {
-            host = h
-        }
-        if !trustedHosts[host] {
-            http.Error(w, "invalid host", http.StatusBadRequest)
-            return
-        }
-        next.ServeHTTP(w, r)
-    })
-}
+### CSRF
+
+CORS is not a CSRF control. For cookie-authenticated state changes:
+
+- Reject state changes over safe methods such as `GET` and `HEAD`.
+- Validate a CSRF token and/or strict `Origin`/Fetch Metadata policy appropriate to the architecture.
+- Set `SameSite` as defense in depth, not the only control when cross-site flows are required.
+- Test simple form content types, missing/`null` origins, redirects, login/logout, and CORS-independent browser requests.
+
+### CORS
+
+Prefer a mature, tested middleware or a narrow implementation with these properties:
+
+- Exact, normalized origin allowlist per environment; no suffix or substring matching.
+- Credentials enabled only when required; never combine credentialed access with wildcard origin.
+- Methods and request headers allowlisted per route, not advertised globally.
+- Preflight requests rejected when origin, method, or headers are not authorized; do not return `204` for every `OPTIONS` request.
+- `Vary` includes `Origin` and the relevant preflight request headers without overwriting existing values.
+- Private-network and `null` origins handled by explicit policy.
+- Runtime browser/preflight tests cover accepted and rejected cases.
+
+## Rate Limiting and Circuit Breakers
+
+Use the gateway for global policy when the API SRG requires a gateway. App-level limits can add defense in depth but an in-memory limiter is per process and does not prove a multi-replica policy.
+
+Rate-limit design evidence should identify:
+
+- Stable client key: authenticated subject/client or non-secret API key ID; use IP only with a validated proxy chain and an explicit fallback policy.
+- Scope: global, client, tenant, route, and expensive-operation limits.
+- Algorithm, rate, burst, concurrency, queue, and retry behavior.
+- Bounded storage and eviction resistant to high-cardinality key exhaustion.
+- Behavior across replicas, restarts, partitions, and shared-store failure.
+- `429` response contract and `Retry-After` policy where appropriate.
+- Required audit event on enforcement without recording secrets.
+- Load tests proving enforcement and acceptable collateral impact.
+
+Avoid copying a mutex-protected map with O(n) eviction into production; an attacker can turn key cardinality and eviction work into a denial of service.
+
+For outbound dependencies, combine context deadlines, bounded retries with jitter, and a circuit breaker. Define which failures count, open/half-open thresholds, recovery probes, and fail-secure behavior. Audit/observe breaker state changes without leaking request data.
+
+## HTTP Methods, Host, and Browser Headers
+
+### Methods
+
+Declare allowed methods per route and return `405 Method Not Allowed` with a deterministic `Allow` header for a known route. Do not globally block `PATCH` or `OPTIONS` when the API contract requires them. Make CORS preflight handling route-aware.
+
+### Host and authority
+
+Do not use `r.Host` or forwarded host/proto values to build redirects, password-reset links, issuer URLs, or security decisions until validated against environment configuration. Handle ports, IPv6 literals, case, trailing dots, and internationalized names deliberately; reject malformed authority rather than attempting permissive repair.
+
+At a trusted edge, prefer overwriting a single canonical external host/scheme value and authenticate the edge-to-app hop.
+
+### Security headers
+
+- Set HSTS at the externally visible TLS terminator and only over HTTPS. HSTS does not itself satisfy the TLS transport finding.
+- Use `includeSubDomains` or preload only after verifying the entire domain estate; these settings can make unrelated sites unreachable.
+- Set CSP, `frame-ancestors`, and related browser headers for HTML content according to that UI's needs. They add little to a JSON-only API response.
+- Apply `Cache-Control: no-store` to sensitive responses, not indiscriminately to every asset and endpoint.
+- Verify headers in runtime responses through the real edge path.
+
+## Compliance Evidence Template
+
+```text
+Benchmark:        [exact title, version/release, release date]
+Source package:   [official URL or repository, filename, checksum]
+Identifiers:      [V-ID, SV-/rule ID, SRG ID, CCI]
+Title / Severity: [verbatim from benchmark]
+Applicability:    [Applicable / Not Applicable + rationale and approval]
+Responsibility:   [APP / EDGE / PLATFORM / IDP / SHARED]
+Status:           [Not a Finding / Open / Not Applicable / Not Reviewed]
+Evidence:
+  - [artifact or test, version/commit, environment, timestamp, result]
+Analysis:         [explicit link from evidence to check text]
+Evidence gaps:    [unavailable artifacts or untested behavior]
+Remediation:      [specific action, owner, validation test]
 ```
 
----
+## Tooling as Supporting Evidence
 
-## Evidence Artifact Templates
+```bash
+# Source analysis; review and triage every result.
+gosec -fmt sarif -out gosec.sarif ./...
 
-### Compliance finding output format
+# Known Go dependency and standard-library vulnerabilities.
+govulncheck ./...
 
-For each STIG control reviewed, document:
+# Tests and concurrency defects.
+go test -race -count=1 ./...
 
-```
-Control ID:       [V-XXXXXX or SRG-APP-XXXXXX-API-XXXXXX]
-Control Title:    [requirement statement]
-Source:           [ASD STIG / Web Server SRG / API SRG]
-Applicability:    [Applicable / Not Applicable — with rationale if N/A]
-Responsibility:   [APP / GW/EDGE / SHARED / PLATFORM]
-Status:           [Satisfied / Not Satisfied / Partially Satisfied]
-Evidence:         [code reference, config export, log sample, scan result]
-Remediation:      [if not satisfied: specific action items]
+# Example FIPS build selection; verify current toolchain support first.
+GOFIPS140=certified go build -trimpath -o myapp .
 ```
 
-### Evidence types by control family
+Useful gosec signals include G108 (profiling endpoint), G112/G114 (HTTP server timeout patterns), G201/G202 (SQL construction), G204 (command execution), G402 (TLS configuration), and G404 (non-cryptographic randomness). Rule availability changes by gosec version.
 
-| Control family | Code evidence | Config evidence | Runtime evidence |
-|---|---|---|---|
-| TLS/Transport | `tls.Config` source, no plaintext listeners | Gateway TLS policy export | TLS scan results (testssl.sh, sslyze) |
-| Auth/Authz | Middleware chain, per-route scopes, fail-closed tests | IdP/gateway auth config | Auth failure audit logs |
-| Audit logging | Structured log implementation, redaction logic | Log pipeline config, SIEM integration | Sample audit log entries showing all 6 fields |
-| Error handling | Central error handler, no internal leakage tests | Debug mode disabled | Negative tests showing generic errors |
-| Input validation | Validation middleware, parameterized queries | N/A | gosec scan results (G201, G202, G204) |
-| Secrets | No hardcoded secrets in source | Vault/KMS integration | Secret scanning results (gosec G101) |
-| Rate limiting | Throttle middleware, 429 response, audit events | Gateway rate limit config | Rate-limit audit log samples |
-| Session mgmt | Cookie flags, session ID generation, timeout logic | N/A | Response headers showing Secure/HttpOnly |
-| FIPS crypto | `crypto/fips140` check, build commands | `GOFIPS140` build config | FIPS mode verification log |
-| Attack surface | No pprof/expvar imports, route inventory | Build tag gating for debug | Route list showing no debug endpoints |
+Scanner output is not a STIG result. Record the scanner version and configuration, remove false positives with analysis, test the deployed behavior, and map only when the benchmark check text actually matches.
+
+## Frequent Assessment Errors
+
+- Treating this targeted reference as full ASD or Web Server SRG coverage.
+- Citing a `V-` ID without the benchmark version, rule title, or check text.
+- Marking application code Open when the gateway fully owns and proves the control.
+- Marking a gateway control Not a Finding without proving direct backend access is blocked.
+- Treating HSTS as proof of TLS configuration.
+- Treating `crypto/rand` alone as proof of FIPS validation.
+- Treating `GODEBUG=fips140=only` as a recommended production mode.
+- Treating a trusted CIDR alone as proof that forwarded identity headers are authentic.
+- Treating successful JWT signature verification as authorization.
+- Treating cookie `MaxAge` as server-side session termination.
+- Treating CORS as CSRF protection.
+- Logging raw request metadata to satisfy audit-detail requirements.
+- Treating gosec or govulncheck results as direct benchmark findings.

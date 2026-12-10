@@ -116,35 +116,43 @@ Reach for intrinsics only after auto-vectorization has been tried and inspected.
 mod simd {
     use std::arch::x86_64::*;
 
+    /// Scalar reference and fallback: wrapping (mod 2^32) sum.
+    pub fn wrapping_sum_scalar(xs: &[i32]) -> i32 {
+        xs.iter().fold(0i32, |acc, &x| acc.wrapping_add(x))
+    }
+
     #[target_feature(enable = "avx2")]
-    fn sum_avx2(xs: &[i32]) -> i32 {
+    fn wrapping_sum_avx2(xs: &[i32]) -> i32 {
         let (chunks, rest) = xs.as_chunks::<8>();
         let mut acc = _mm256_setzero_si256();                          // safe inside this fn
         for c in chunks {
             // SAFETY: `c` is a valid `[i32; 8]`; loadu has no alignment requirement.
             let v = unsafe { _mm256_loadu_si256(c.as_ptr().cast()) };
-            acc = _mm256_add_epi32(acc, v);
+            acc = _mm256_add_epi32(acc, v);                            // wraps per lane
         }
-        let mut out = [0i32; 8];
-        // SAFETY: `out` is 32 writable bytes; storeu has no alignment requirement.
-        unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), acc) };
-        out.iter().sum::<i32>() + rest.iter().sum::<i32>()
+        let mut lanes = [0i32; 8];
+        // SAFETY: `lanes` is 32 writable bytes; storeu has no alignment requirement.
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), acc) };
+        wrapping_sum_scalar(&lanes).wrapping_add(wrapping_sum_scalar(rest))
     }
 
-    pub fn sum(xs: &[i32]) -> i32 {
+    pub fn wrapping_sum(xs: &[i32]) -> i32 {
         if is_x86_feature_detected!("avx2") {
             // SAFETY: the CPU supports AVX2, checked on the line above.
-            unsafe { sum_avx2(xs) }
+            unsafe { wrapping_sum_avx2(xs) }
         } else {
-            xs.iter().sum()
+            wrapping_sum_scalar(xs)
         }
     }
 }
 ```
 
+- **Decide the overflow (or rounding) policy first, then implement it in every part**: the vector loop, the horizontal reduction, the remainder, and the scalar fallback. Integer SIMD adds always wrap, while `+` and `iter().sum()` panic on overflow in builds with overflow checks (debug and test by default). Mixing them makes the paths disagree: SIMD reorders the additions, so a checked horizontal sum can panic on input whose sequential sum never overflows, and lane wraparound can hide an overflow the scalar path would catch. Wrapping addition is associative, so the version above returns the same value on every path.
+- When overflow must be detected rather than wrapped, widen instead (accumulate `i32` values in `i64` lanes) and check once at the end.
+- Test the SIMD path against the scalar reference on the same inputs, including extreme values and lengths that are not a multiple of the lane count, in both debug and release builds.
 - Calling a `#[target_feature]` function from code that does not enable the feature is still `unsafe`: the caller vouches for the CPU.
 - Do the feature check once outside the hot loop, not per element. A `#[target_feature]` function cannot be inlined into a caller without the feature, so put the whole loop inside it.
-- Always keep a scalar fallback and test both paths.
+- Always keep a scalar fallback.
 
 ## Inlining and outlining
 

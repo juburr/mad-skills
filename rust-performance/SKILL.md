@@ -68,7 +68,7 @@ Load only the file that matches the current need.
 - Do not claim a speedup without a before/after measurement on the same machine. Unmeasured advice is a hypothesis; say so.
 - Do not reach for `unsafe` (`get_unchecked`, `unwrap_unchecked`, raw pointers) until the safe alternatives are exhausted and the assembly shows the check inside the hot loop.
 - Treat an allocator swap, a hasher swap, `#[inline(always)]`, and `target-cpu` as experiments to benchmark, not as defaults to apply.
-- Never apply a behavior-changing optimization silently: float reassociation (results change in the last digits), a non-SipHash hasher (HashDoS exposure), `panic = "abort"` (no unwinding), `target-cpu` (binary no longer portable). Apply it only when the user's request already permits it; otherwise leave it out, measure it separately, and report it as an option with its trade-off.
+- Never apply a behavior-changing optimization silently: float reassociation (results change: usually in the last digits, but arbitrarily with cancellation or overflow), a non-SipHash hasher (HashDoS exposure), `panic = "abort"` (no unwinding), `target-cpu` (binary no longer portable). Apply it only when the user's request already permits it; otherwise leave it out, measure it separately, and report it as an option with its trade-off.
 - Watch the other metrics while optimizing one. Reading a whole file into memory or caching results trades RSS for speed; report the trade.
 - Keep the project's existing runtime and concurrency model unless a measurement justifies another.
 - Respect the MSRV. Do not introduce an API newer than `rust-version` allows; Clippy's `incompatible_msrv` lint and `cargo +<msrv> check` verify it.
@@ -85,7 +85,7 @@ Use this table for static review and for turning a profile's hot spots into fixe
 | `Vec::new()`, `String::new()`, `format!`, `to_string()`, `collect()` per iteration of a hot loop | Allocation per iteration | Hoist and `.clear()`; `write!` into a reused buffer; keep the iterator chain |
 | `.clone()` of `String`/`Vec`/large structs to satisfy the borrow checker | Deep copy | Borrow, `Arc<str>`/`Arc<[T]>`, `Cow`, or `mem::take` |
 | `map.entry(key.clone())` / `entry(format!(..))` with `String` keys | Allocates a key on every lookup, hit or miss | `get_mut(&str)` first, insert on miss |
-| `xs.iter().sum::<f32>()` or a float dot product in a hot kernel | Cannot vectorize: float addition is not associative (8x within the kernel) | Chunked accumulators or `algebraic_add` (Rust 1.98+); changes results in the last digits |
+| `xs.iter().sum::<f32>()` or a float dot product in a hot kernel | Cannot vectorize: float addition is not associative (8x within the kernel) | Chunked accumulators or `algebraic_add` (Rust 1.98+); changes numeric results, so validate against the input range and required accuracy first |
 | `a[i]` with several slices or computed indices in a hot loop | Bounds check per access | `zip`, `as_chunks`, re-slice to a common length first |
 | `HashMap<u32, _>`/short-string keys with the default hasher in a hot path | SipHash dominates | `foldhash` or `rustc-hash` when keys are not attacker-controlled |
 | `Box<dyn Trait>` call or small cross-crate function call per element | Blocks inlining and vectorization | Generics or enum dispatch; `#[inline]` on small public library functions; LTO |

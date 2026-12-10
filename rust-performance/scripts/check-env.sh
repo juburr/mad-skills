@@ -15,24 +15,38 @@ fi
 
 row() { printf '%-22s %s\n' "$1" "$2"; }
 
-echo "== Toolchain"
-if command -v rustc >/dev/null 2>&1; then
-  row "rustc" "$(rustc --version)"
-  row "host" "$(rustc -vV | awk '/^host:/ {print $2}')"
-else
+# rustup picks the toolchain from the working directory (rust-toolchain.toml,
+# `rustup override`), so every toolchain probe must run inside the project.
+# RUSTUP_AUTO_INSTALL=0 keeps this script read-only: without it, probing a
+# project pinned to a toolchain that is not installed would download it.
+in_project() { (cd "$project_dir" && RUSTUP_AUTO_INSTALL=0 "$@"); }
+
+echo "== Toolchain (as resolved in $project_dir)"
+if ! command -v rustc >/dev/null 2>&1; then
   row "rustc" "missing (install via https://rustup.rs)"
-fi
-if command -v cargo >/dev/null 2>&1; then
-  row "cargo" "$(cargo --version)"
+elif rustc_version="$(in_project rustc --version 2>/dev/null)"; then
+  row "rustc" "$rustc_version"
+  row "host" "$(in_project rustc -vV | awk '/^host:/ {print $2}')"
 else
+  row "rustc" "not runnable here: the toolchain this project pins is probably not installed"
+fi
+if ! command -v cargo >/dev/null 2>&1; then
   row "cargo" "missing"
+elif cargo_version="$(in_project cargo --version 2>/dev/null)"; then
+  row "cargo" "$cargo_version"
+else
+  row "cargo" "not runnable here (see rustc)"
 fi
 if command -v rustup >/dev/null 2>&1; then
+  # Shows which toolchain is active and why (default, override, or toolchain file).
+  row "active toolchain" "$(in_project rustup show active-toolchain 2>&1 | head -n 1)"
   # llvm-tools provides llvm-profdata, which cargo-pgo requires.
-  if rustup component list --installed 2>/dev/null | grep -q '^llvm-tools'; then
-    row "llvm-tools" "installed"
-  else
-    row "llvm-tools" "missing (rustup component add llvm-tools-preview; needed for PGO)"
+  if components="$(in_project rustup component list --installed 2>/dev/null)"; then
+    if grep -q '^llvm-tools' <<<"$components"; then
+      row "llvm-tools" "installed"
+    else
+      row "llvm-tools" "missing (rustup component add llvm-tools-preview; needed for PGO)"
+    fi
   fi
 fi
 
@@ -83,7 +97,14 @@ echo "== Project: $project_dir"
 manifest=""
 if command -v cargo >/dev/null 2>&1; then
   # Profiles are only honored in the workspace root manifest, so resolve it.
-  manifest="$(cd "$project_dir" && cargo locate-project --workspace --message-format plain 2>/dev/null || true)"
+  manifest="$(in_project cargo locate-project --workspace --message-format plain 2>/dev/null || true)"
+fi
+if [[ -z "$manifest" && -f "$project_dir/Cargo.toml" ]]; then
+  # cargo could not resolve the workspace (for example the pinned toolchain is
+  # not installed). Fall back to the manifest in the given directory.
+  manifest="$project_dir/Cargo.toml"
+  echo "note: cargo could not resolve the workspace root; reading $manifest directly"
+  echo "      (if this is a workspace member, its [profile.*] sections are ignored by Cargo)"
 fi
 if [[ -z "$manifest" || ! -f "$manifest" ]]; then
   echo "no Cargo workspace found here; skipping project checks"

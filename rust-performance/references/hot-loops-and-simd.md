@@ -88,7 +88,15 @@ let sum = xs.iter().fold(0.0f32, |acc, &x| acc.algebraic_add(x));
 let dot = a.iter().zip(b).fold(0.0f32, |acc, (x, y)| acc.algebraic_add(x.algebraic_mul(*y)));
 ```
 
-Both change the summation order, so results can differ from the sequential sum in the last bits (often more accurate, never bit-identical). Do not apply either where results must be reproducible bit-for-bit, and tell the user about the change. Rust has no `-ffast-math` equivalent.
+Both change the summation order, and therefore the result. Rust has no `-ffast-math` equivalent; this is the opt-in form, and it carries the same risks:
+
+- For well-conditioned data (values of similar magnitude and sign) the difference is confined to the last digits, and pairwise accumulation is usually the more accurate of the two.
+- With cancellation (large values of opposite sign) or widely mixed magnitudes the difference can be arbitrarily large, not just rounding noise.
+- Intermediate overflow behaves differently. Sixteen alternating `f32::MAX` / `-f32::MAX` values sum to `0` sequentially but to `NaN` with the 8-lane version above: each lane overflows to `±inf` before anything cancels.
+- NaN/infinity propagation and the sign of a zero result may differ.
+- `algebraic_*` results are additionally unspecified across compiler versions, targets, and optimization levels, so they are not reproducible between builds.
+
+Apply either fix only after checking the kernel's input range and the accuracy the workload needs, and compare old and new results on representative and adversarial inputs (extreme magnitudes, cancelling pairs, NaN/inf if they can occur). Never apply it where results must be bit-reproducible (hashes, checksums, consensus, golden-file tests). Report the change in numerical behavior to the user.
 
 Integer reductions do not have this problem and vectorize as written.
 

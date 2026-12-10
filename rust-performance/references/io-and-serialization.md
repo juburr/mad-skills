@@ -20,7 +20,7 @@ Use when a profile shows time in `write`/`read` syscalls, formatting, parsing, o
 | Slow | Fast | Measured |
 |---|---|---|
 | `println!` in a loop | `let mut out = BufWriter::new(io::stdout().lock());` then `writeln!(out, ...)` | 300k lines to a pipe: 377 ms vs 19 ms |
-| `serde_json::to_writer(File, ..)` | Wrap the file in `BufWriter` | 200k records: 1.27 s vs 16 ms |
+| `serde_json::to_writer(File, ..)` | Wrap the file in `BufWriter`, then `flush()` | 200k records: 1.27 s vs 16 ms |
 | `serde_json::from_reader(File)` | `BufReader`, or better `fs::read` + `from_slice` | 1.70 s vs 101 ms vs 79 ms |
 | `for line in reader.lines()` | `read_line` into one reused `String` | 1.6x faster; one allocation total |
 
@@ -38,7 +38,7 @@ out.flush()?;                                   // errors on implicit drop-flush
 ```
 
 - `Stdout` is line-buffered even when redirected to a file or pipe, and `println!` takes the lock on every call. Both costs disappear with `lock()` + `BufWriter`.
-- Always `flush()` a `BufWriter` explicitly before it drops; a failed flush in `Drop` is silently ignored.
+- Always `flush()` a `BufWriter` explicitly before it drops; a failed flush in `Drop` is silently ignored. Keep the writer in a variable and lend it (`&mut writer`) to anything that takes a writer by value, so it is still there to flush.
 - `fs::read` / `fs::read_to_string` size the buffer from file metadata and are the fastest way to load a whole file. They hold the entire file in memory: when peak RSS is the metric or the file may be huge, stream through a `BufReader` instead.
 - `BufReader::with_capacity` / `BufWriter::with_capacity` (default 8 KiB): larger buffers help for large sequential transfers.
 - Do not wrap an in-memory reader (`&[u8]`, `Cursor`) in `BufReader`; it only adds a copy.
@@ -81,7 +81,13 @@ static WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\w+")
 ## serde
 
 - Deserialize from a slice when the input is already in memory: `from_slice`/`from_str` are faster than `from_reader` and enable borrowing.
-- Serialize with `to_writer(BufWriter::new(file))`, or `to_vec` then one `write_all`.
+- Serialize through a `BufWriter` that is kept and flushed, or with `to_vec` followed by one `write_all`. Passing `BufWriter::new(file)` by value lets `to_writer` return `Ok` while bytes are still buffered; the flush then happens in `Drop`, where a full disk or other write error is discarded and the output is silently truncated:
+
+```rust
+let mut writer = BufWriter::new(File::create(path)?);
+serde_json::to_writer(&mut writer, &value)?;
+writer.flush()?;                               // surfaces the write error
+```
 - Skip work entirely: `#[serde(skip)]` unused fields, deserialize into a struct with only the needed fields (unknown fields are skipped cheaply), keep untouched subtrees as `&RawValue` (`serde_json` feature `raw_value`).
 - `serde_json::Value` allocates a tree of maps and strings. Deserialize into typed structs on hot paths.
 - When parsing itself dominates, avoid materializing what is only aggregated: iterate records with `serde_json::Deserializer::from_slice(bytes).into_iter::<T>()` (concatenated or line-delimited values), or implement `Visitor`/`DeserializeSeed` to fold values as they are parsed instead of collecting a `Vec`.

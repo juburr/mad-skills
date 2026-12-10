@@ -10,6 +10,7 @@ Use when code scales poorly with threads, when a service has high latency at low
 - False sharing
 - Tokio: keeping the executor responsive
 - Tokio: CPU-bound work
+- Tokio: diagnosing latency
 - Channels and backpressure
 
 ## Choosing a model
@@ -133,6 +134,13 @@ let result = handle.await?;
 ```
 
 `std::thread::available_parallelism()` replaces the `num_cpus` crate (still needed only for physical-core counts). It is not cached: call it once at startup, not in hot code.
+
+## Tokio: diagnosing latency
+
+Sampling profilers show where CPU goes, not why a Tokio service has high latency at low CPU. For that:
+
+- `tokio-console` (`cargo install --locked tokio-console`): per-task busy/scheduled/idle time and poll-duration histograms. Requires building the app with `RUSTFLAGS="--cfg tokio_unstable"`, Tokio's `tracing` feature, and `console_subscriber::init()`. Long poll times identify tasks that block the executor.
+- `tokio-metrics`: `TaskMonitor` exports slow-poll counts and scheduling delay for production metrics without the unstable cfg.
 
 ## Channels and backpressure
 

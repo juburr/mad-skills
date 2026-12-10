@@ -138,7 +138,15 @@ let mut ids: FxHashMap<u32, u32> = FxHashMap::default();
 
 - None of these resist a determined HashDoS attacker. Keep SipHash for maps keyed by attacker-controlled input (HTTP headers, user-supplied JSON keys) and say so in a comment when switching.
 - Enforce the choice project-wide with Clippy's `disallowed_types` (`clippy.toml`: `disallowed-types = ["std::collections::HashMap", "std::collections::HashSet"]`).
-- Look up once: `map.entry(k).or_default()` instead of `contains_key` + `insert`. With `String` keys, `hashbrown::HashMap::entry_ref(&str)` allocates the key only on first insert.
+- Look up once: `map.entry(k).or_default()` instead of `contains_key` + `insert`.
+- `entry` needs an owned key, so with `String` keys it allocates on every lookup. With std, probe by reference first and allocate only on a miss; `hashbrown::HashMap::entry_ref(&str)` does the same in one lookup:
+
+```rust
+match map.get_mut(key) {                       // key: &str, no allocation on a hit
+    Some(count) => *count += 1,
+    None => { map.insert(key.to_owned(), 1); }
+}
+```
 - Iterating a `HashMap` visits every bucket: O(capacity), not O(len). A map that once held millions of entries stays slow to iterate after `clear`/`retain` until `shrink_to_fit`.
 - Derived `Hash` on large structs hashes every field. Hash a precomputed ID instead when one exists.
 

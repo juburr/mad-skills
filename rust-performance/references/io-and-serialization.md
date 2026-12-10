@@ -39,7 +39,7 @@ out.flush()?;                                   // errors on implicit drop-flush
 
 - `Stdout` is line-buffered even when redirected to a file or pipe, and `println!` takes the lock on every call. Both costs disappear with `lock()` + `BufWriter`.
 - Always `flush()` a `BufWriter` explicitly before it drops; a failed flush in `Drop` is silently ignored.
-- `fs::read` / `fs::read_to_string` size the buffer from file metadata and are the fastest way to load a whole file.
+- `fs::read` / `fs::read_to_string` size the buffer from file metadata and are the fastest way to load a whole file. They hold the entire file in memory: when peak RSS is the metric or the file may be huge, stream through a `BufReader` instead.
 - `BufReader::with_capacity` / `BufWriter::with_capacity` (default 8 KiB): larger buffers help for large sequential transfers.
 - Do not wrap an in-memory reader (`&[u8]`, `Cursor`) in `BufReader`; it only adds a copy.
 - For bytes that need no UTF-8 validation, `read_until(b'\n', &mut Vec<u8>)` skips the validation `read_line` performs.
@@ -64,14 +64,14 @@ let mut fbuf = zmij::Buffer::new();
 out.write_all(fbuf.format(3.14159f64).as_bytes())?;
 ```
 
+## Parsing and text scanning
+
 Compile a `Regex` once, never per call or per iteration (construction costs far more than a match):
 
 ```rust
 use std::sync::LazyLock;   // Rust 1.80+
 static WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\w+").unwrap());
 ```
-
-## Parsing and text scanning
 
 - `str::parse::<f64>()` and integer parsing in std are already fast (Eisel-Lemire for floats). Replace them only when a profile says so; `lexical-core` (1.0+) parses directly from bytes.
 - Validate UTF-8 once at the boundary (`str::from_utf8`), then work on `&str`. Repeated `String::from_utf8_lossy` or `chars().count()` in loops re-scan the data.
@@ -84,6 +84,7 @@ static WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\w+")
 - Serialize with `to_writer(BufWriter::new(file))`, or `to_vec` then one `write_all`.
 - Skip work entirely: `#[serde(skip)]` unused fields, deserialize into a struct with only the needed fields (unknown fields are skipped cheaply), keep untouched subtrees as `&RawValue` (`serde_json` feature `raw_value`).
 - `serde_json::Value` allocates a tree of maps and strings. Deserialize into typed structs on hot paths.
+- When parsing itself dominates, avoid materializing what is only aggregated: iterate records with `serde_json::Deserializer::from_slice(bytes).into_iter::<T>()` (concatenated or line-delimited values), or implement `Visitor`/`DeserializeSeed` to fold values as they are parsed instead of collecting a `Vec`.
 - Binary formats for internal data: `postcard`, `bitcode`, `wincode`, or `rkyv`. `bincode` is discontinued; do not add it to new code.
 
 ## Zero-copy deserialization with serde
@@ -120,6 +121,7 @@ struct Record<'a> {
 - `&'a str` is only safe for inputs known to contain no escapes. With `serde_json` an escaped string yields `invalid type: string ..., expected a borrowed string`.
 - Borrowing requires a deserializer that hands out slices of its input: `serde_json::from_str`/`from_slice`, `postcard::from_bytes`, `rmp_serde::from_slice`, `toml::from_str` (toml 1.0+). `from_reader` APIs require `DeserializeOwned` and cannot borrow.
 - The input buffer must outlive the deserialized value, which usually means holding both in the same scope or struct.
+- The gain is one allocation per borrowed string. It matters when the data is string-heavy; for numeric-heavy records it is usually within noise and not worth the lifetime parameter.
 
 ## rkyv
 

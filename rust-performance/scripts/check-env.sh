@@ -71,7 +71,8 @@ fi
 if [[ -r /proc/sys/kernel/perf_event_paranoid ]]; then
   row "perf_event_paranoid" "$(cat /proc/sys/kernel/perf_event_paranoid)"
   echo "  (<=1 lets samply/perf sample without root; 2 allows user-space only via perf;"
-  echo "   >2 denies unprivileged profiling. Lower with: sudo sysctl kernel.perf_event_paranoid=1)"
+  echo "   >2 denies unprivileged profiling. Lowering it is a system-wide security change:"
+  echo "   ask the user, or use the Callgrind fallback instead)"
 fi
 if [[ -r /sys/kernel/mm/transparent_hugepage/enabled ]]; then
   row "transparent hugepages" "$(cat /sys/kernel/mm/transparent_hugepage/enabled)"

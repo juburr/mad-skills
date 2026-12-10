@@ -1,15 +1,27 @@
-# Profiling and Benchmarking
+# Profiling
 
-Commands for finding the bottleneck and proving a change helped. Run `bash scripts/check-env.sh` first to see which of these tools are installed.
+Commands for locating a bottleneck. `bash scripts/check-env.sh` reports which of these tools are installed.
 
 ## Contents
 
+- First look: user vs system time
 - Profiling build
 - CPU profilers
 - Heap profiling with dhat
-- Benchmarking: Criterion, Gungraun, hyperfine
 - Inspecting machine code
-- Async runtime diagnosis
+
+## First look: user vs system time
+
+```bash
+time ./target/release/my-app <workload>
+```
+
+| Split | Meaning | Next |
+|---|---|---|
+| Mostly `sys` | Syscall-bound: unbuffered I/O, tiny reads/writes, excessive `mmap`/`munmap` from allocation | Fix I/O buffering before profiling further |
+| `real` far above `user + sys` | Waiting: locks, sleeps, network, disk, or an idle async runtime | Off-CPU problem; a CPU profiler will not show it |
+| `user + sys` far above `real` | Multi-threaded; check whether the extra CPU buys throughput | Contention if scaling is poor |
+| Mostly `user` | CPU-bound | CPU profiler |
 
 ## Profiling build
 
@@ -61,10 +73,16 @@ perf record --call-graph dwarf ./target/profiling/my-app && perf report
 cargo flamegraph --profile profiling --bin my-app -- --args
 
 # callgrind
-valgrind --tool=callgrind ./target/profiling/my-app && callgrind_annotate callgrind.out.*
+valgrind --tool=callgrind --collect-systime=nsec ./target/profiling/my-app && callgrind_annotate callgrind.out.*
 ```
 
-Linux sampling needs `kernel.perf_event_paranoid <= 1` for `samply` (`sudo sysctl kernel.perf_event_paranoid=1`). When that is not possible (CI, locked-down containers), fall back to Callgrind or to instrumented timing.
+Linux sampling needs `kernel.perf_event_paranoid <= 1` for `samply`. Lowering it (`sudo sysctl kernel.perf_event_paranoid=1`) changes a system-wide security setting: ask the user first. Where it cannot be changed (CI, containers), use Callgrind.
+
+Callgrind caveats:
+
+- It runs the program 20-50x slower. Shrink the workload until the native run takes about a second.
+- It counts instructions, so time spent blocked in syscalls is invisible: an I/O-bound program looks cheap. Add `--collect-systime=nsec` to record syscall counts and time per call site, and always check the `time` user/sys split first.
+- The total instruction count (`Collected :` line) is deterministic to a fraction of a percent, which makes it a reliable before/after metric when wall time is noisy.
 
 Read a profile for self time first (where instructions execute), then inclusive time (which call trees are expensive). Allocation-heavy code shows up as time in `malloc`/`free`/`realloc`, `alloc::raw_vec`, and `memcpy`/`memmove`; switch to a heap profiler when those dominate.
 
@@ -104,107 +122,6 @@ cargo run --profile profiling --features dhat-heap
 - Lock in allocation counts with heap usage tests: `dhat::Profiler::builder().testing().build()`, then `dhat::HeapStats::get()` and `dhat::assert_eq!`. Put each such test in its own integration-test file (one profiler per process).
 - The crate does not profile `memcpy`; Valgrind's `--tool=dhat` (Linux) does (`--copy-profile=yes`). `heaptrack` (Linux) is an alternative that needs no code changes.
 
-## Benchmarking
-
-Pick the benchmark by what must be proven:
-
-| Question | Tool |
-|---|---|
-| Is the whole program faster on a real input? | `hyperfine` |
-| Is this function/kernel faster? | Criterion |
-| Did this PR regress performance, checked in CI? | Gungraun (instruction counts are deterministic; wall time on shared runners is not) |
-
-### Criterion
-
-Add with `cargo add --dev criterion --features html_reports`, then:
-
-```toml
-[[bench]]
-name = "my_benchmark"
-harness = false
-```
-
-```rust
-// benches/my_benchmark.rs
-use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
-use std::hint::black_box;
-
-fn bench_hot_function(c: &mut Criterion) {
-    let data = setup_test_data();
-    c.bench_function("hot_function", |b| {
-        b.iter(|| hot_function(black_box(&data)))
-    });
-    // When the routine consumes or mutates its input, keep setup out of the timing:
-    c.bench_function("sort", |b| {
-        b.iter_batched(|| data.clone(), |mut d| d.sort_unstable(), BatchSize::SmallInput)
-    });
-}
-
-criterion_group!(benches, bench_hot_function);
-criterion_main!(benches);
-```
-
-```bash
-cargo bench --bench my_benchmark -- --save-baseline before
-# ... make the change ...
-cargo bench --bench my_benchmark -- --baseline before
-```
-
-- Always pass `--bench <name>`. A bare `cargo bench -- --save-baseline before` also runs the lib/bin test harnesses, which reject the flag with `Unrecognized option: 'save-baseline'`. (Alternative: set `bench = false` on every `[lib]` and `[[bin]]` target.)
-- Import `black_box` from `std::hint`. `criterion::black_box` is deprecated (Criterion 0.6+).
-- Wrap inputs in `black_box` so the optimizer cannot constant-fold them; `b.iter` already black-boxes the return value.
-- Benchmark at realistic input sizes: a kernel that fits in L1 tells nothing about one that misses cache in production.
-- Trust the reported `change:` interval and p-value rather than two point estimates. An interval that straddles zero is not a win.
-
-### Gungraun (formerly iai-callgrind)
-
-`iai-callgrind` is end-of-life; the same project continues as `gungraun`. Requires Valgrind, so Linux in practice; not available on Windows.
-
-```bash
-cargo add --dev gungraun
-cargo install gungraun-runner --version <same version as the gungraun dependency>   # mismatch is a hard error
-```
-
-```toml
-[[bench]]
-name = "my_gungraun_bench"
-harness = false
-
-[profile.bench]
-debug = true
-```
-
-```rust
-// benches/my_gungraun_bench.rs
-use gungraun::{library_benchmark, library_benchmark_group, main};
-use std::hint::black_box;
-
-#[library_benchmark]
-#[bench::small(setup_data(1_000))]
-fn bench_hot_function(data: Vec<u64>) -> u64 {
-    black_box(hot_function(black_box(&data)))
-}
-
-library_benchmark_group!(name = my_group; benchmarks = bench_hot_function);
-main!(library_benchmark_groups = my_group);
-```
-
-Run with `cargo bench --bench my_gungraun_bench`. Arguments to `#[bench::id(...)]` are evaluated outside the measured region. Instruction counts catch codegen and algorithmic regressions but not wall-clock effects such as cache misses on real hardware, lock contention, or I/O.
-
-### hyperfine
-
-```bash
-hyperfine --warmup 3 './target/release/app-old input.dat' './target/release/app-new input.dat'
-```
-
-Build both binaries first and compare them in one invocation so they share machine state. hyperfine 2.x runs commands without a shell; pass `--shell=default` when the command needs pipes or redirection.
-
-### Noise control
-
-- Close other workloads; on Linux pin with `taskset -c <core>` and use the `performance` governor for small deltas.
-- Compare before/after in the same session on the same machine. Never compare against numbers from another machine or an earlier day.
-- Treat differences inside the run-to-run spread as "no change" and say so.
-
 ## Inspecting machine code
 
 ```bash
@@ -217,10 +134,3 @@ cargo asm --lib my_crate::module::hot_function --rust     # interleave source li
 - Run `cargo asm --lib` with no function to list candidates; a trailing index selects among monomorphizations.
 - For snippets use Compiler Explorer (godbolt.org) with `-C opt-level=3` and the same `-C target-cpu` as the real build.
 - Look for: `panic_bounds_check` calls inside loops, scalar instructions (`addss`, `mulsd`) where packed ones (`addps`, `vmulpd`) are expected, calls to `memcpy`/`alloc` in inner loops, and non-inlined calls to tiny functions.
-
-## Async runtime diagnosis
-
-Sampling profilers show where CPU goes, not why a Tokio service has high latency at low CPU. For that:
-
-- `tokio-console` (`cargo install --locked tokio-console`): per-task busy/scheduled/idle time and poll-duration histograms. Requires building the app with `RUSTFLAGS="--cfg tokio_unstable"`, Tokio's `tracing` feature, and `console_subscriber::init()`. Long poll times identify tasks that block the executor.
-- `tokio-metrics`: `TaskMonitor` exports slow-poll counts and scheduling delay for production metrics without the unstable cfg.

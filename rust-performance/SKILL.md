@@ -1,385 +1,132 @@
 ---
 name: rust-performance
-description: Guides Rust performance optimization including profiling, build configuration,
-  allocation reduction, data structure selection, hot loop tuning, memory layout, and
-  parallelism. Use when optimizing Rust code for speed or memory, choosing performance-oriented
-  data structures, configuring release builds, profiling bottlenecks, or reviewing code
-  for performance anti-patterns.
+description: Guides Rust performance optimization and review, covering profiling, benchmarking, release build tuning (LTO, PGO, target-cpu), allocation reduction, data structure and hasher selection, hot-loop vectorization, I/O buffering, and Rayon/Tokio scaling. Use when optimizing Rust code for speed or memory, diagnosing a slow or regressed Rust program, profiling or benchmarking with samply, perf, or Criterion, configuring release builds, or reviewing Rust code for performance problems.
 ---
 
 # Rust Performance
 
-Practical guide for writing and reviewing high-performance Rust code. Covers Rust 2021+ edition. Check the project's `Cargo.toml` (`rust-version` field and `edition`) to determine the target Rust version and adjust advice accordingly.
+Evidence-driven workflow for making Rust code faster or leaner, plus the Rust-specific facts that are easy to get wrong.
 
-The core principle: **measure first, optimize hot paths, validate every change**. Most large wins come from algorithm and data-structure changes, not micro-optimizations. Never optimize without profiling evidence.
+Verified against Rust 1.100 and the crate releases current at that time. Advice marked "Rust 1.NN+" needs that toolchain: check `rustc --version` and the project's `rust-version` (MSRV) in `Cargo.toml` before using it. Add crates with `cargo add <crate>` rather than copying version numbers.
 
-## Performance Workflow
+## Workflow
 
-When optimizing Rust code, follow this sequence:
+1. **Set the target.** Name the metric (wall time, throughput, p99 latency, peak RSS, allocations) and a representative workload. If the user gave neither, choose a reasonable one and state the assumption.
+2. **Check the environment.** Run `bash scripts/check-env.sh [project-dir]`: it reports the toolchain, installed profilers, profiling permissions, and the project's Cargo profile and rustflags.
+3. **Rule out configuration problems** before touching code:
+   - Is the slow binary a `--release` build? Debug builds are 10-100x slower.
+   - Does the root `Cargo.toml` override `[profile.release]` with something slow (`opt-level` below 3, `debug-assertions`, `overflow-checks`, `incremental`)?
+   - Run Clippy with the opt-in performance lints. It catches only a few of the red flags below, so a clean run proves little:
+     ```bash
+     cargo clippy --release -- -W clippy::assigning_clones -W clippy::redundant_clone \
+       -W clippy::needless_collect -W clippy::inefficient_to_string \
+       -W clippy::format_push_string -W clippy::large_futures -W clippy::or_fun_call
+     ```
+4. **Record a baseline.**
+   ```bash
+   time ./target/release/app <workload>                   # mostly `sys` time = syscall-bound: suspect unbuffered I/O first
+   hyperfine --warmup 2 './target/release/app <workload>'  # discards stdout; add `--output pipe` if the program prints a lot
+   ```
+   For a single function use a Criterion benchmark instead (`references/benchmarking.md`).
+5. **Profile an optimized build that has debug info.** Do not guess from reading the code when the program can be run.
+   ```toml
+   # workspace root Cargo.toml
+   [profile.profiling]
+   inherits = "release"
+   debug = "line-tables-only"
+   strip = "none"
+   ```
+   ```bash
+   cargo build --profile profiling
+   samply record ./target/profiling/app <workload>        # needs perf_event_paranoid <= 1
+   # Fallback where sampling is blocked (containers, CI). 20-50x slower: use a small workload.
+   valgrind --tool=callgrind --collect-systime=nsec ./target/profiling/app <small workload>
+   ```
+   More tools, heap profiling, and assembly inspection: `references/profiling.md`.
+6. **Fix the largest measured cost first.** Match each hot spot against the red-flag table (fix directly) or the reference table (read the file). Among candidates of similar size, prefer: algorithm and data structure → I/O and allocation behavior → data layout → contention and parallelism → loop-level tuning → build flags. Change one thing at a time.
+7. **Re-measure against the baseline.** Keep a change only when the improvement exceeds run-to-run noise. A sound fix whose effect is hidden by the noise of a much larger bottleneck is not disproven: set it aside and re-measure after the larger one is fixed.
+8. **Report** using the template at the end.
 
-1. **Profile** -- Identify hot code with a sampling profiler (`samply`, `cargo flamegraph`, `perf`). Use DHAT or `dhat-rs` for allocation hotspots. Always profile release builds.
-2. **Target** -- Focus on the top 1-3 bottlenecks. Most programs spend 80%+ of time in <20% of code.
-3. **Hypothesize** -- Choose an optimization strategy based on the bottleneck type (CPU-bound, allocation-heavy, I/O-bound, cache-unfriendly).
-4. **Benchmark** -- Write `criterion` benchmarks for the hot code path before changing anything. Establish a baseline.
-5. **Optimize** -- Apply the smallest change that addresses the bottleneck. Use the guidance in this skill.
-6. **Validate** -- Re-run benchmarks. If improvement is <5%, reconsider whether the change is worth the complexity.
-7. **Re-profile** -- Confirm the bottleneck shifted. Repeat from step 1.
+When the code cannot be built or run, do a static review with the red-flag table and label every finding a **hypothesis**.
 
-## Quick Impact Table
+## Reference files
 
-Optimizations ranked by effort-to-impact ratio. Try these first when profiling reveals a general bottleneck.
+Load only the file that matches the current need.
 
-Actual impact is workload-dependent. The ranges below reflect community benchmarks and case studies but 0% improvement is common; always measure.
-
-| Optimization | Effort | Reported Range | When to use |
-|---|---|---|---|
-| Switch global allocator (mimalloc/jemalloc) | 2 lines | 0-15% | Multi-threaded workloads, allocation-heavy code, musl targets |
-| Enable LTO + `codegen-units = 1` | 3 lines Cargo.toml | 0-20% | Any release binary where build time is acceptable |
-| `target-cpu=native` | 1 env var | Variable | Deployment builds where binary portability is not needed |
-| Replace `HashMap` hasher | Drop-in type alias | 0-20% | Hashing is a profiled bottleneck; inputs are trusted |
-| `Vec::with_capacity` / `reserve` | Trivial | Variable | Size is known or estimable; allocation profiler shows churn |
-| Reuse collections with `.clear()` | Small refactor | Variable | Collections recreated in loops |
-| `clone_from` instead of `= clone()` | Trivial | Variable | Cloning into existing capacity (Vec, String, HashMap) |
-| Iterators instead of indexed access | Trivial | Variable | Hot loops with bounds-check overhead |
-
-## Build Configuration
-
-### Release Profile for Speed
-
-```toml
-[profile.release]
-opt-level = 3          # Maximum optimization (default for release)
-lto = "fat"            # Whole-program LTO; can significantly improve runtime (benchmark)
-codegen-units = 1      # Single codegen unit; better optimization, slower compile
-panic = "abort"        # Smaller binary, no unwind tables (disables catch_unwind)
-strip = "symbols"      # Remove symbols; reduces binary size (incompatible with profiling)
-```
-
-**Note**: `strip = "symbols"` removes debug info and symbols needed by profilers and backtraces. Do not combine `strip` with the profiling-friendly settings below. Use a custom profile (see below) to avoid accidentally shipping one config when you need the other.
-
-**LTO tiers** (lightest to heaviest):
-- `lto = "off"` -- disables LTO entirely, including thin-local
-- `lto = false` -- thin-local LTO only (default)
-- `lto = "thin"` -- cross-crate thin LTO; good compile-time/runtime balance
-- `lto = "fat"` (or `lto = true`) -- full whole-program LTO; maximum optimization, slowest compile
-
-Validate with benchmarks; effects are workload-dependent.
-
-### Profiling-Friendly Release Build
-
-Use a custom profile that inherits from `release` to avoid config collisions between speed and profiling settings:
-
-```toml
-[profile.profiling]
-inherits = "release"
-debug = "line-tables-only"   # Minimal debug info for profiler stack traces
-strip = "none"               # Preserve symbols for profiler output
-```
-
-```bash
-RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling
-```
-
-**Linux with lld/mold**: If flamegraph or perf stack traces look broken (addresses like `0xffffffffffffffff`), add `-C link-arg=-Wl,--no-rosegment`. The default `--rosegment` layout in lld/mold places `.eh_frame_hdr` and `.text` in separate ELF segments, which breaks perf's DWARF-based stack unwinding.
-
-If profiler output shows mangled Rust symbols, prefer tools that demangle natively (Firefox Profiler, Hotspot) or post-process with `rustfilt`. Nightly toolchains default to v0 mangling since 2025-11-21; stable still defaults to legacy. Only adjust `-C symbol-mangling-version=v0` when you have a concrete tool compatibility problem.
-
-### Target-Specific Tuning
-
-```bash
-RUSTFLAGS="-C target-cpu=native" cargo build --release
-```
-
-Enables CPU-specific instructions (AVX2, BMI2, etc.) available on the build machine. Do not use if binaries must run on other hardware. For portable deployment across a fleet with a known baseline, consider targeting a specific level (e.g., `-C target-cpu=x86-64-v3`) instead of `native`. The binary will still crash (SIGILL) on machines that don't support the targeted level.
-
-### Profile-Guided Optimization (PGO)
-
-PGO can yield significant improvement (10-20% reported in some workloads; less in others). The workflow: compile with `-Cprofile-generate`, run representative workloads to collect `.profraw` data, recompile with `-Cprofile-use`. The `cargo-pgo` crate automates this. Worth the effort for frequently deployed binaries (CLIs, servers).
-
-## Profiling Tools
-
-| Tool | Platform | Best for |
+| File | Covers | Load when |
 |---|---|---|
-| `samply` | Linux, macOS, Windows | Sampling profiler; Firefox Profiler output; easiest to start with |
-| `cargo flamegraph` | Linux, macOS, Windows | Flame graph visualization of CPU hotspots (uses `perf` on Linux, `xctrace` on macOS, `blondie` on Windows) |
-| `perf` | Linux | Hardware counters, detailed CPU analysis; view with Hotspot |
-| DHAT / `dhat-rs` | Linux (native) / all (crate) | Heap allocation profiling; identifies hot allocation sites and peak memory |
-| `heaptrack` | Linux | Heap profiling with visualization |
-| Cachegrind / Callgrind | Linux | Instruction counts, cache miss analysis |
-| Coz (`coz-rs`) | Linux | Causal profiling -- identifies which functions matter for end-to-end improvement |
+| `references/profiling.md` | user/sys triage, profiling build flags, samply, perf, flamegraph, Callgrind, dhat heap profiling, `cargo asm` | A profiler setup fails or more than the step 5 commands is needed; heap profiling; reading assembly |
+| `references/benchmarking.md` | hyperfine, Criterion, Gungraun for CI, noise control | Writing a benchmark, comparing before/after, or results are noisy |
+| `references/io-and-serialization.md` | Buffered I/O, stdout locking, formatting, regex and parsing, serde, zero-copy borrowing, rkyv, `bytes`, mmap | High `sys` time; `read`/`write`, `fmt`, `serde`, or parsing in the profile |
+| `references/allocation-and-data-structures.md` | Allocation patterns, `SmallVec`/`CompactString`, arenas, interning, global allocators (mimalloc, jemalloc, musl), hashers, map alternatives, type sizes, SoA and hot/cold layout | `malloc`/`free`/`realloc`/`memcpy`, `RawVec` growth, or hashing (`sip`, `Hasher`) in the profile; high RSS; choosing a collection |
+| `references/hot-loops-and-simd.md` | Bounds-check elimination, auto-vectorization blockers, float reductions, `std::arch`, cross-crate inlining, `#[cold]`, dispatch, branches, iterator pitfalls | One CPU-bound loop or small function dominates; `panic_bounds_check` or scalar code where SIMD is expected |
+| `references/concurrency-and-async.md` | Rayon granularity and pools, locks, contention, false sharing, Tokio blocking rules, CPU work from async, tokio-console, channels and backpressure | Poor scaling with threads, lock or atomic contention, async latency while CPUs are idle |
+| `references/build-configuration.md` | Release profile, LTO tiers, `codegen-units`, `panic`, `target-cpu`, rustflags placement, PGO and BOLT with `cargo-pgo` | Code-level hot spots are exhausted, the profile is flat, or code is slow only across crate boundaries |
 
-### Benchmarking
+## Rules that override instincts
 
-- **`criterion`** -- Standard micro-benchmarking library. Statistical analysis, outlier detection, comparison between runs.
-- **`iai-callgrind`** -- Instruction-count-based benchmarks via Valgrind. Deterministic results suitable for CI where wall-clock benchmarks are noisy.
+- Do not claim a speedup without a before/after measurement on the same machine. Unmeasured advice is a hypothesis; say so.
+- Do not reach for `unsafe` (`get_unchecked`, `unwrap_unchecked`, raw pointers) until the safe alternatives are exhausted and the assembly shows the check inside the hot loop.
+- Treat an allocator swap, a hasher swap, `#[inline(always)]`, and `target-cpu` as experiments to benchmark, not as defaults to apply.
+- Never apply a behavior-changing optimization silently: float reassociation (results change: usually in the last digits, but arbitrarily with cancellation or overflow), a non-SipHash hasher (HashDoS exposure), `panic = "abort"` (no unwinding), `target-cpu` (binary no longer portable). Apply it only when the user's request already permits it; otherwise leave it out, measure it separately, and report it as an option with its trade-off.
+- Watch the other metrics while optimizing one. Reading a whole file into memory or caching results trades RSS for speed; report the trade.
+- Keep the project's existing runtime and concurrency model unless a measurement justifies another.
+- Respect the MSRV. Do not introduce an API newer than `rust-version` allows; Clippy's `incompatible_msrv` lint and `cargo +<msrv> check` verify it.
 
-**Recommended flow**: Profile to find hotspots, write `criterion` benchmarks for hot paths, use `iai-callgrind` in CI for regression detection.
+## Red flags
 
-## Allocation & Memory
+Use this table for static review and for turning a profile's hot spots into fixes. Ordered roughly by how often each one is the actual problem.
 
-Allocation churn is the most common, most fixable performance bottleneck in Rust. Measure with DHAT before optimizing.
-
-### Pre-Allocate When Size Is Known
-
-```rust
-let mut v = Vec::with_capacity(n);
-for item in items {
-    v.push(item);
-}
-```
-
-Applies to `Vec`, `String`, `HashMap`, `HashSet`, and `VecDeque`. Use `reserve` or `reserve_exact` when the final size becomes known mid-function.
-
-### Reuse Buffers
-
-`Vec` never automatically shrinks. Clearing and refilling reuses the existing allocation:
-
-```rust
-buf.clear();       // retains capacity
-buf.extend(data);  // no reallocation if data fits
-```
-
-Declare collections outside loops and `.clear()` between iterations. Pass `&mut Vec<T>` to functions instead of returning `Vec<T>` when the caller can provide a reusable buffer.
-
-### Clone Efficiently
-
-Use `a.clone_from(&b)` instead of `a = b.clone()`. `clone_from` reuses `a`'s existing allocation when the type supports it (`Vec`, `String`, `HashMap`, `Box<[T]>`).
-
-### Avoid Unnecessary Allocations in Hot Paths
-
-| Pattern | Allocates | Prefer |
+| Pattern | Why it is slow | Fix |
 |---|---|---|
-| `format!("{}", x)` / `x.to_string()` | Always (new `String`) | `write!()` into reusable `String`, or `itoa`/`ryu` for numeric hot paths |
-| `String::from` / `to_string` in loops | Per iteration | Reuse buffer with `.clear()` |
-| `collect::<Vec<_>>()` mid-chain | Always | Chain more iterators, or `for_each()` |
-| `BufRead::lines()` | New `String` per line | `read_line()` with reusable `String` |
-| `Vec::new()` in hot loops | Per iteration | Declare outside loop, `.clear()` |
+| `println!`/`print!` in a loop; `File`/`TcpStream` read or written without `BufReader`/`BufWriter`; `serde_json::from_reader(file)` | One syscall per call (measured 20-80x) | Lock stdout and wrap in `BufWriter`; buffer files; `fs::read` + `from_slice` |
+| Accidental O(n²): `Vec::contains`/`remove(0)`/`insert(0, ..)` in a loop, repeated sorting, nested scans (shows as `memcmp`/`memmove`/`eq` in a profile) | Algorithmic | `HashSet`/`VecDeque`/sort once/index |
+| `Regex::new` or other expensive construction (parsers, HTTP clients, compiled templates) inside a function called repeatedly | Rebuilt on every call | `static` + `LazyLock`, or build once and pass by reference |
+| `Vec::new()`, `String::new()`, `format!`, `to_string()`, `collect()` per iteration of a hot loop | Allocation per iteration | Hoist and `.clear()`; `write!` into a reused buffer; keep the iterator chain |
+| `.clone()` of `String`/`Vec`/large structs to satisfy the borrow checker | Deep copy | Borrow, `Arc<str>`/`Arc<[T]>`, `Cow`, or `mem::take` |
+| `map.entry(key.clone())` / `entry(format!(..))` with `String` keys | Allocates a key on every lookup, hit or miss | `get_mut(&str)` first, insert on miss |
+| `xs.iter().sum::<f32>()` or a float dot product in a hot kernel | Cannot vectorize: float addition is not associative (8x within the kernel) | Chunked accumulators or `algebraic_add` (Rust 1.98+); changes numeric results, so validate against the input range and required accuracy first |
+| `a[i]` with several slices or computed indices in a hot loop | Bounds check per access | `zip`, `as_chunks`, re-slice to a common length first |
+| `HashMap<u32, _>`/short-string keys with the default hasher in a hot path | SipHash dominates | `foldhash` or `rustc-hash` when keys are not attacker-controlled |
+| `Box<dyn Trait>` call or small cross-crate function call per element | Blocks inlining and vectorization | Generics or enum dispatch; `#[inline]` on small public library functions; LTO |
+| Blocking calls or long CPU loops inside `async fn`; `par_iter` inside a Tokio task | Stalls the executor | `spawn_blocking` for blocking I/O; Rayon + `oneshot` for CPU work |
+| `Mutex`/atomic/`Arc::clone` touched per item inside a parallel loop | Serializes the loop | Per-thread accumulation with `fold` + `reduce`; pass `&T` |
+| Unbounded channel or queue in a long-running service | Unbounded memory under load | Bounded channel, handle backpressure |
+| Static musl binary (Alpine, `*-musl` targets) with multi-threaded allocation | musl's allocator contends on one lock | `mimalloc` or `tikv-jemallocator` as global allocator |
+| Enum with one huge variant; structs over ~128 bytes moved through channels or stored in big `Vec`s | `memcpy` per move, poor cache density | `Box` the large variant; shrink or split the type |
 
-### Alternative Allocators
+## Outdated recipes to avoid
 
-Switching the global allocator can improve performance without code changes:
+Widely repeated advice that no longer holds. Open the matching reference file before writing benchmark, profiler, allocator, or serde-borrowing code; the tested, current forms are there.
 
-- **mimalloc** -- Often fastest in benchmarks, especially multi-threaded and musl targets. Up to 11% throughput improvement in web API workloads.
-- **jemalloc** -- Good for long-running servers. Enable transparent huge pages via `MALLOC_CONF` or `_RJEM_MALLOC_CONF` (tikv-jemallocator builds jemalloc with a `_rjem_` prefix by default, which changes the env var name).
+- **Criterion**: import `black_box` from `std::hint` (`criterion::black_box` is deprecated). `cargo bench -- --save-baseline x` fails with `Unrecognized option` unless `--bench <name>` is given.
+- **`iai-callgrind` is end-of-life**; the project continues as `gungraun`.
+- **jemalloc options** go in `_RJEM_MALLOC_CONF`; plain `MALLOC_CONF` is silently ignored by a default `tikv-jemallocator` build.
+- **serde borrowing**: `#[serde(borrow)]` on `Vec<Cow<str>>` or `Option<Cow<str>>` compiles but always allocates; nested positions need `serde_with::BorrowCow`.
+- **`std::arch` intrinsics** are mostly safe to call inside a `#[target_feature]` function (Rust 1.87+). `std::simd` remains nightly-only.
+- **`std::sync::mpsc`** is the crossbeam-channel implementation (Rust 1.67+) and is not slower. `std::thread::available_parallelism()` replaces `num_cpus`.
+- **`bincode`** is discontinued, and **`ryu`** is superseded by `zmij` (std `NumBuffer`, Rust 1.98+, covers integers).
+- **v0 symbol mangling and the LLD linker** are defaults now (Rust 1.97+ and 1.90+ on x86-64 Linux); drop flags that set them, and expect `perf` to need `--no-rosegment`.
 
-**The default musl allocator can cause dramatic slowdowns** (up to 7x reported in some workloads). If targeting musl (Alpine, static binaries), benchmark with an alternative allocator early -- the difference can be significant but varies by workload.
+## Report template
 
-Treat allocator changes as experiments -- benchmark before and after. See `references/reference.md` for setup code.
+```text
+Goal / metric:
+Workload and assumptions:
+Toolchain and build profile:
+Baseline:
+Bottleneck (evidence):
+Change(s), each with its measured effect:
+Result (before → after, with spread):
+Behavior changes / trade-offs (output, memory, portability):
+Not applied (options needing approval, or measured as no gain):
+Next step:
+```
 
-### Small-Buffer Optimization
+Label anything not measured as a hypothesis.
 
-For collections that are usually small, avoid heap allocation entirely:
+## Script
 
-| Crate | Type | Behavior |
+| Script | What it does | Run when |
 |---|---|---|
-| `smallvec` | `SmallVec<[T; N]>` | Inline up to N elements, then spills to heap |
-| `arrayvec` | `ArrayVec<T, N>` | Fixed capacity, never heap-allocates, panics on overflow |
-| `tinyvec` | `TinyVec<[T; N]>` | Like SmallVec but requires `T: Default`, no `unsafe` |
-| `smartstring` | `SmartString` | Inline strings up to 23 bytes (64-bit) |
-| `compact_str` | `CompactString` | Similar to smartstring; benchmarks slightly faster |
-
-Use `SmallVec` for adjacency lists, small buffers, and collections where N covers >90% of cases.
-
-## Data Structures
-
-### HashMap Hasher Selection
-
-The default `HashMap` uses SipHash 1-3 -- DoS-resistant but slow for small keys. If hashing is a profiled bottleneck and inputs are trusted:
-
-| Hasher | Crate | Speed | Best for |
-|---|---|---|---|
-| FxHash | `rustc-hash` | Fastest | Integer keys, compiler internals |
-| AHash | `ahash` | Very fast (uses AES-NI) | General trusted-input replacement |
-| NoHash | `nohash-hasher` | Zero cost | Keys already well-distributed (random u64 IDs) |
-
-For very small maps (<20 keys), `micromap` uses linear search and can outperform hash-based maps by avoiding hashing overhead.
-
-**Always document the DoS tradeoff** when replacing the default hasher. Use the default for untrusted input.
-
-### HashMap Iteration Cost
-
-Iteration is **O(capacity)**, not O(len) -- empty buckets are visited. If you iterate frequently, avoid leaving capacity far above len. Use `shrink_to_fit()` after bulk removals if iteration performance matters.
-
-### Ordered and Small-Key Maps
-
-- **`BTreeMap` / `BTreeSet`** -- Ordered iteration; competitive when iteration dominates or keys are range-queried.
-- **`Vec<(K,V)>` with linear scan** -- Often wins for very small maps (<10-20 entries) due to cache locality and branch prediction.
-- **`IndexMap`** -- Deterministic insertion-order iteration with hash-based lookup.
-
-### Enum and Niche Optimization
-
-The Rust compiler uses invalid bit patterns to store enum discriminants without extra space. The following `Option<T>` niche optimizations are **guaranteed** by the language:
-
-- `Option<&T>` / `Option<&mut T>` = pointer-sized (null represents `None`)
-- `Option<Box<T>>` = pointer-sized (null represents `None`)
-- `Option<NonZeroU32>` (and other `NonZero*` types) = same size as inner type (zero represents `None`)
-- `Option<NonNull<T>>` = pointer-sized
-- `Option<fn(...)>` (function pointers) = pointer-sized
-
-Use `NonZero*` types when zero is not a valid value to get free `Option` wrapping. Use `bitflags` or `enumflags2` instead of `HashSet<EnumVariant>` for flag sets.
-
-### Concurrent Maps
-
-For read-heavy concurrent workloads, `DashMap` provides a sharded concurrent HashMap that avoids the coarse granularity of `RwLock<HashMap>`. For concurrent ordered access, `crossbeam-skiplist` provides lock-free ordered maps.
-
-## Hot Loops & Codegen
-
-### Bounds Check Elimination
-
-Rust bounds-checks every index operation. In hot loops, prefer safe elimination techniques in this order:
-
-1. **Use iterators** -- `for x in slice` has no bounds checks
-2. **Use `chunks_exact()`** -- Tells the compiler the chunk size, enabling vectorization
-3. **Slice once, index the sub-slice** -- Helps the optimizer reason about lengths
-4. **Add assertions** -- `assert!(idx < slice.len())` before the loop lets the compiler elide checks inside
-5. **Last resort: `get_unchecked()`** -- Requires explicit safety invariant comment and tests
-
-### Inlining
-
-- `#[inline]`, `#[inline(always)]`, `#[inline(never)]` are hints, not guarantees.
-- Inlining is non-transitive -- if `f` calls `g`, both may need attributes.
-- Re-measure after adding inline hints; inlining can unpredictably help or hurt.
-- **Hot/cold split**: Mark hot functions `#[inline(always)]` and cold error paths `#[inline(never)]` or `#[cold]` to keep hot code tight.
-
-```rust
-#[inline(always)]
-fn hot_path(data: &[u8]) -> u64 { /* fast path */ }
-
-#[cold]
-#[inline(never)]
-fn handle_error(err: Error) { /* rare path */ }
-```
-
-### Machine Code Inspection
-
-For very hot code, inspect generated assembly:
-- **Compiler Explorer** (godbolt.org) for small snippets
-- **`cargo-show-asm`** for full projects
-
-Look for: removable bounds checks, missed vectorization, unexpected function calls in inner loops.
-
-## Memory Layout & Cache
-
-### Struct Layout
-
-`repr(Rust)` (the default) allows the compiler to reorder fields, and rustc actively does so to reduce padding. However, the exact layout is unspecified and can change between compiler versions -- do not rely on any particular ordering for correctness. Use `repr(C)` only when C ABI compatibility is needed.
-
-**Hot/cold field splitting**: Group frequently accessed fields together. Move rarely-used fields behind `Box` so hot data packs tightly into cache lines:
-
-```rust
-struct Particle {
-    position: Vec3,    // hot: accessed every frame
-    velocity: Vec3,    // hot: accessed every frame
-    cold: Box<ParticleMetadata>,  // cold: accessed rarely
-}
-```
-
-### Structure of Arrays (SoA)
-
-When iterating over a single field across many items, SoA layout improves cache utilization and enables SIMD:
-
-```rust
-// AoS: iterating positions loads velocity/mass into cache too
-struct Particle { position: Vec3, velocity: Vec3, mass: f32 }
-let particles: Vec<Particle> = ...;
-
-// SoA: iterating positions only loads positions
-struct Particles {
-    positions: Vec<Vec3>,
-    velocities: Vec<Vec3>,
-    masses: Vec<f32>,
-}
-```
-
-SoA can substantially improve performance in data-intensive loops (reported 20-50% in some benchmarks, but highly workload-dependent). AoS is simpler and better when you access all fields together.
-
-### False Sharing Prevention
-
-In concurrent code, threads modifying adjacent data can invalidate each other's cache lines. Pad per-thread data to prevent false sharing. The effective padding needed differs from raw cache line sizes — for example, `CachePadded` uses 128 bytes on x86-64 because Intel's spatial prefetcher pulls pairs of 64-byte lines. Prefer `crossbeam_utils::CachePadded<T>` over hard-coding `#[repr(align(N))]`, as it encodes conservative per-architecture padding:
-
-```rust
-use crossbeam_utils::CachePadded;
-use std::sync::atomic::AtomicU64;
-
-struct PerThreadCounters {
-    hits: CachePadded<AtomicU64>,
-    misses: CachePadded<AtomicU64>,
-}
-```
-
-### Wrapper Type Overhead
-
-`RefCell` and `Mutex` add non-trivial access cost. If you usually access multiple wrapped values together, wrap them together:
-
-```rust
-// Instead of separate locks per field:
-// x: Arc<Mutex<u32>>, y: Arc<Mutex<u32>>
-
-// Coalesce into one lock:
-xy: Arc<Mutex<(u32, u32)>>
-```
-
-Review red flag: many fine-grained `Arc<Mutex<_>>` fields in a hot path. Propose coalescing based on access patterns.
-
-## Parallelism & Concurrency
-
-### Rayon for CPU-Bound Work
-
-Rayon parallelizes data-parallel workloads by changing `.iter()` to `.par_iter()`. Key considerations:
-
-- Requires sufficient work per element (>1us per element or >1M elements) to offset overhead
-- Use `sum`/`fold`/`reduce` patterns rather than shared mutable state
-- Control thread count with a dedicated pool rather than `build_global()`, which can only be called once per process (subsequent calls return `Err`, causing panics if unwrapped -- a common footgun in libraries and tests):
-  ```rust
-  let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
-  pool.install(|| {
-      // parallel work uses this pool
-  });
-  ```
-- Rayon defaults to logical core count. Whether physical-only is better depends on the workload -- memory-bandwidth-bound work may benefit from fewer threads, while compute-bound work with sufficient ILP can benefit from SMT. Benchmark to decide.
-
-### Tokio: Don't Block the Executor
-
-Blocking calls or heavy compute inside a future prevents the executor from driving other futures. Use `spawn_blocking` for blocking I/O.
-
-**But**: `spawn_blocking` is not a CPU-parallelism engine. Its thread limit is very large by default. For CPU-bound work offloaded from async:
-- Bound concurrency with a `Semaphore`
-- Or use a dedicated Rayon pool
-
-`spawn_blocking` tasks **cannot be aborted** once started. Dropping a Tokio runtime blocks indefinitely waiting for blocking tasks to complete. Use `shutdown_timeout` or `shutdown_background` to bound or skip that wait.
-
-### Bounded Channels and Backpressure
-
-Unbounded queues can consume all memory in long-running services. Always use bounded channels (`tokio::sync::mpsc::channel(cap)`, `crossbeam::channel::bounded(cap)`) and handle backpressure.
-
-Review red flag: any producer/consumer pipeline with an unbounded queue in a long-running service.
-
-### Async vs Threads Decision
-
-| Workload | Use | Why |
-|---|---|---|
-| I/O-bound, many concurrent ops | Async (tokio) | Thousands of connections, minimal CPU per op |
-| CPU-bound parallelism | Threads (Rayon) | Data-parallel computation across cores |
-| Mixed | Tokio for I/O + `spawn_blocking`/Rayon for CPU | Never run CPU loops inside async tasks |
-
-## Common Anti-Patterns
-
-| Anti-pattern | Why it hurts | Fix |
-|---|---|---|
-| Benchmarking debug builds | 10-100x slower; results meaningless | Always `--release` |
-| Unnecessary `.clone()` on `String`/`Vec` | Heap allocation per clone | Pass `&str`/`&[T]`, use `Cow`, or `Arc<str>` |
-| `format!()` / `to_string()` in hot paths | Allocates a new `String` | `write!()` into reusable buffer, or `itoa`/`ryu` |
-| `Box<dyn Trait>` in hot paths | Vtable indirection, prevents inlining | Generics, `impl Trait`, or enum dispatch |
-| `collect()` mid-iterator-chain | Intermediate allocation | Chain more iterators |
-| `Vec::new()` inside hot loops | Allocation per iteration | Declare outside, `.clear()` |
-| `HashMap` with default hasher on int keys | SipHash overhead for trusted data | `FxHashMap` or `AHashMap` |
-| `repr(packed)` for "performance" | Misaligned access, worse codegen | Only for FFI/on-disk formats |
-| Inline hints without measurement | Can bloat code, hurt icache | Always benchmark before/after |
-| Unbounded queues in servers | Memory exhaustion | Bounded channels + backpressure |
-| Blocking sync I/O in async tasks | Starves the executor | `spawn_blocking`, async I/O, or dedicated runtime |
-
-## Reference Files
-
-| File | Contents | Load when |
-|---|---|---|
-| `references/reference.md` | Alternative allocator setup code, zero-copy patterns (bytes, mmap, serde, rkyv), SIMD and auto-vectorization guidance, string interning and arena allocators, compile-time computation (const fn, const generics, build scripts), detailed profiling setup, benchmarking framework examples, iterator performance patterns | Needing code examples, implementation patterns, zero-copy or SIMD guidance, allocator setup, or detailed tooling configuration for any topic above |
+| `scripts/check-env.sh [project-dir]` | Read-only report: rustc/cargo versions, installed profiling tools, `perf_event_paranoid`, and the workspace's `[profile.*]` sections and rustflags | **Execute** with `bash` at the start of a performance task (workflow step 2) |

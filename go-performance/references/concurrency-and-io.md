@@ -20,17 +20,27 @@ Default to `errgroup` with a limit. `g.Go` blocks while `limit` goroutines are r
 
 ```go
 func processAll(ctx context.Context, items []Item, limit int) error {
-    g, ctx := errgroup.WithContext(ctx)
+    g, gctx := errgroup.WithContext(ctx)
     g.SetLimit(limit)
+    skipped := false
     for _, item := range items {
-        if ctx.Err() != nil {
-            break // a task failed; stop submitting
+        if gctx.Err() != nil {
+            skipped = true // a task failed or the caller cancelled; stop submitting
+            break
         }
-        g.Go(func() error { return process(ctx, item) })
+        g.Go(func() error { return process(gctx, item) })
     }
-    return g.Wait()
+    if err := g.Wait(); err != nil {
+        return err
+    }
+    if skipped {
+        return ctx.Err() // caller cancelled; skipped items must not look like success
+    }
+    return nil
 }
 ```
+
+`g.Wait` returns only errors from submitted functions. It does not report cancellation of the parent context, so a loop that stops submitting must return that error itself.
 
 Use a fixed worker pool reading from a channel instead when each worker holds expensive state (a connection, a large scratch buffer, a per-worker encoder).
 
@@ -223,7 +233,7 @@ Always `rows.Close()` (or iterate to the end) and prefer prepared statements or 
 - `bufio.Scanner` fails with `bufio.ErrTooLong` on tokens over 64 KiB (`bufio.MaxScanTokenSize`). Call `Scanner.Buffer(buf, max)` before scanning long lines.
 - Use `io.Copy` / `io.CopyN` instead of manual loops. On Linux it uses `sendfile`, `splice`, or `copy_file_range` when both sides are the right concrete types (`*os.File`, `*net.TCPConn`). Wrapping either side in another type usually disables the fast path.
 - `io.CopyBuffer` with a pooled buffer avoids the 32 KiB allocation per copy when no fast path applies.
-- `io.ReadAll` holds the whole input in memory. Stream when the size is large or attacker-controlled, and bound it with `io.LimitReader` or `http.MaxBytesReader`. Go 1.26 made `io.ReadAll` about twice as fast with roughly half the allocation, which removes most reasons for hand-written replacements.
+- `io.ReadAll` holds the whole input in memory. Process incrementally when the size is large or attacker-controlled (`io.Copy` for pass-through, element-wise decoding for JSON), and bound it with `io.LimitReader` or `http.MaxBytesReader`. Go 1.26 made `io.ReadAll` about twice as fast with roughly half the allocation, which removes most reasons for hand-written replacements.
 - Pool `bufio.Reader` / `bufio.Writer` with `sync.Pool` and `Reset(conn)` in servers with many short connections.
 
 ## JSON
@@ -232,7 +242,7 @@ Always `rows.Close()` (or iterate to the end) and prefer prepared statements or 
 
 Steps, cheapest first:
 
-1. Stream with `json.Decoder` / `json.Encoder` instead of buffering whole documents.
+1. Process large inputs incrementally instead of holding whole documents (see the table below).
 2. Decode into structs, not `map[string]any` or `any`.
 3. Avoid double encoding (`json.RawMessage` for pass-through fragments).
 4. Move to Go 1.27+: `encoding/json` runs on the `encoding/json/v2` engine with the same behavior. The Go team reports significantly faster decoding and encoding at parity; confirm with your payloads.
@@ -245,5 +255,35 @@ Steps, cheapest first:
 | `github.com/goccy/go-json` | Runtime-built per-type encoders using `unsafe`, no code generation | Drop-in API; relies on runtime internals |
 | `github.com/bytedance/sonic` | JIT and SIMD native code | amd64 and arm64 only; needs `ConfigStd` for stdlib-compatible output; silently falls back to `encoding/json` on Go versions newer than the release supports |
 | `github.com/mailru/easyjson` | Generated marshalers | No reflection; generated code must be regenerated when types change |
+
+### Incremental processing
+
+Swapping `json.Unmarshal` for `json.NewDecoder(r).Decode(&v)` does not reduce memory: `Decoder.Decode` buffers the complete next JSON value before unmarshaling, and `Encoder.Encode` builds the complete output before one `Write`. This holds on the v2 engine too.
+
+| Goal | API | Memory held |
+|---|---|---|
+| Decode one large document into one value | `json.Decoder.Decode(&v)` | Whole document plus the result |
+| Same, Go 1.27+ | `jsonv2.UnmarshalRead(r, &v)` | A small read buffer plus the result |
+| Walk a large array or a stream of values | `dec.Token()` for `[`, then `for dec.More() { dec.Decode(&elem) }` | One element |
+| Same, Go 1.27+ | `jsontext.Decoder` with `jsonv2.UnmarshalDecode(dec, &elem)` | One element |
+| Encode one large value | `json.Encoder.Encode(v)` | Whole output |
+| Same, Go 1.27+ | `jsonv2.MarshalWrite(w, v)` | Written in small chunks |
+| Encode many values | One `Encode` per element, writing delimiters yourself | One element |
+
+```go
+dec := json.NewDecoder(r)
+if _, err := dec.Token(); err != nil { // consume the opening [
+    return err
+}
+for dec.More() {
+    var e Event
+    if err := dec.Decode(&e); err != nil {
+        return err
+    }
+    handle(e)
+}
+_, err := dec.Token() // consume the closing ]
+return err
+```
 
 After a Go toolchain upgrade, re-run JSON benchmarks: `unsafe`- and JIT-based libraries can lose their fast path or fall back until they release support for the new version.

@@ -110,7 +110,7 @@ Treat each row as a prompt to measure, not a rule to apply blindly.
 | Small subslice or substring of a large buffer kept long-term | Pins the whole backing array | `bytes.Clone`, `slices.Clone`, `strings.Clone` |
 | Per-request buffer, encoder, or scratch struct | Allocation per request | `sync.Pool`; reset before reuse; drop oversized items |
 | `[]*T`, pointer-rich maps, many tiny long-lived objects | GC traces every pointer | `[]T`, integer indices, pointer-free key/value types |
-| `io.ReadAll` on large or unbounded input | Whole payload in memory | Stream (`json.Decoder`, `io.Copy`); bound with `http.MaxBytesReader` |
+| `io.ReadAll`, or `json.Decoder.Decode` of one huge document | Whole payload in memory; `Decode` buffers a full value | `io.Copy` for pass-through; decode element by element; bound with `http.MaxBytesReader` |
 | `string(b)` / `[]byte(s)` on hot path | Copy and allocation unless the compiler elides it | Check the elision table in the allocations reference |
 | `time.After` in a hot `select` loop | New timer and channel per iteration | Reuse a `time.Timer` with `Reset`, or use a context deadline |
 | JSON encode/decode dominating a profile | Reflection-driven encoding | Benchmark with real payloads; Go 1.27+ decodes faster; compare alternatives in the I/O reference |

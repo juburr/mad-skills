@@ -1,238 +1,181 @@
 ---
 name: go-performance
-description: Guides writing high-performance Go code and conducting performance-focused code reviews. Use when optimizing Go services for throughput or latency, diagnosing performance regressions, tuning GC or runtime settings, or reviewing Go code for performance pitfalls.
+description: Guides Go performance optimization and performance-focused code review, covering benchmarking with benchstat, pprof and execution-trace profiling, allocation and GC reduction, lock contention, goroutine leaks, runtime tuning (GOGC, GOMEMLIMIT, GOMAXPROCS), and PGO. Use when optimizing Go code for throughput, latency, or memory, diagnosing performance regressions, writing or interpreting Go benchmarks and profiles, tuning GC or container settings, or reviewing Go code for performance pitfalls.
 ---
 
 # Go Performance
 
-Helps write high-throughput, low-latency Go code and review existing code for performance risks across five dimensions: CPU time, allocation rate / GC cost, memory footprint, contention, and I/O overhead.
+Make Go code faster or leaner with evidence, and review Go code for performance risk across CPU time, allocation rate / GC cost, memory footprint, contention, and I/O.
 
-## Measurement-First Workflow
+## Ground Rules
 
-Never optimize without a measured bottleneck. Follow this loop:
+- Never optimize without a measured bottleneck. A benchmark or profile must name the hot spot before code changes.
+- Change one thing at a time, then re-measure with `benchstat`. Revert changes that show no significant gain.
+- Before recommending a version-dependent feature, read the `go` directive in `go.mod` and run `go version`. Some runtime defaults follow the `go` directive of the main module, not the toolchain. See [Version Gates](#version-gates).
+- In reviews, back each finding with evidence (profile line, benchmark delta, or compiler diagnostic). Label unmeasured concerns as hypotheses.
+- Prefer the simplest fix. Do not trade readability for an unmeasured gain.
 
-1. **Establish a baseline** - benchmark the current code with allocation stats.
-2. **Classify the bottleneck** - CPU? allocations/GC? contention? I/O?
-3. **Profile** - select the right profiling tool for the bottleneck class.
-4. **Apply a targeted fix** - change one thing at a time.
-5. **Re-benchmark and compare** - use `benchstat` to confirm statistical improvement.
+## Workflow
+
+1. **Baseline** - benchmark the current code with allocation stats, 10+ runs.
+2. **Classify** - CPU, allocations/GC, memory footprint, contention, or I/O?
+3. **Profile** - pick the tool for that class from the table below.
+4. **Fix** - apply one targeted change.
+5. **Compare** - re-run the same benchmark and compare with `benchstat`.
 
 | Bottleneck | Primary tool | Secondary tool |
 |---|---|---|
 | CPU time | CPU pprof | execution trace |
-| Allocation rate / GC | heap pprof, `-benchmem` | compiler escape analysis (`-m`) |
-| Memory footprint | heap pprof (`inuse_space`) | `runtime/metrics` |
+| Allocation rate / GC | heap pprof (`alloc_space`), `-benchmem` | escape analysis (`-gcflags=-m`) |
+| Memory footprint | heap pprof (`inuse_space`) | `runtime/metrics`, `GODEBUG=gctrace=1` |
 | Lock contention | mutex pprof | block pprof |
-| I/O / scheduling | execution trace | fgprof (off-CPU) |
+| Latency, scheduling, off-CPU waits | execution trace | fgprof (wall-clock profile) |
+| Goroutine leak | `goroutineleak` pprof | goroutine pprof (`?debug=2`) |
 
 ## Benchmarking
 
-### Writing benchmarks
-
-Use `testing.B.Loop()` (Go 1.24+) instead of the traditional `for i := 0; i < b.N; i++` pattern. It prevents compiler dead-code elimination of the benchmark body and avoids running setup code per-iteration:
-
 ```go
-func BenchmarkFoo(b *testing.B) {
-    input := makeInput() // setup runs once
+func BenchmarkEncode(b *testing.B) {
+    input := makeInput() // setup: excluded from timing automatically
     b.ReportAllocs()
-    b.ResetTimer()
     for b.Loop() {
-        _ = Foo(input)
+        Encode(input)
     }
 }
 ```
 
-### Running benchmarks
+- `b.Loop()` (Go 1.24+) resets the timer on first call and keeps call arguments and results alive. Do not add `b.ResetTimer()` or sink variables.
+- The loop condition must be written exactly `b.Loop()`.
+- On Go 1.24 and 1.25, `b.Loop()` blocks inlining into the loop body, which can show allocations that production code does not have. Fixed in Go 1.26.
+- Before Go 1.24, use `for i := 0; i < b.N; i++` with `b.ResetTimer()` after setup and assign results to a package-level sink.
 
 ```bash
-# Run with allocation stats, 10 repetitions for statistical validity
-go test -bench=BenchmarkFoo -benchmem -count=10 ./pkg
-
-# Compare before/after
-benchstat before.txt after.txt
+go test -run='^$' -bench=BenchmarkEncode -benchmem -count=10 ./pkg > old.txt
+# apply the change, then:
+go test -run='^$' -bench=BenchmarkEncode -benchmem -count=10 ./pkg > new.txt
+benchstat old.txt new.txt   # go install golang.org/x/perf/cmd/benchstat@latest
 ```
 
-Use `-count=10` or more for `benchstat` to compute meaningful confidence intervals.
+Run both sides on the same quiet machine. Treat a `~` in the `benchstat` delta column as "no measurable change".
 
-## Profiling
-
-### CPU and memory profiles from benchmarks
+## Profiling Quick Reference
 
 ```bash
-go test -run=^$ -bench=BenchmarkFoo -benchmem \
-  -cpuprofile cpu.prof -memprofile mem.prof ./pkg
-go tool pprof -http=:0 ./pkg.test cpu.prof
+# CPU + allocation profiles from a benchmark (also writes ./pkg.test)
+go test -run='^$' -bench=BenchmarkEncode -cpuprofile cpu.prof -memprofile mem.prof ./pkg
+
+# Read profiles as text (works without a browser)
+go tool pprof -top -cum -nodecount=30 pkg.test cpu.prof
+go tool pprof -list='^example\.com/mod/pkg\.Encode$' pkg.test cpu.prof
+go tool pprof -top -sample_index=alloc_space pkg.test mem.prof
+
+# Live service exposing net/http/pprof on a private port
+curl -o cpu.prof 'http://localhost:6060/debug/pprof/profile?seconds=30'
+curl -o trace.out 'http://localhost:6060/debug/pprof/trace?seconds=5'
 ```
 
-### Contention profiles from benchmarks
+- Use `-top`, `-list`, and `-peek` to read profiles directly. Offer `go tool pprof -http=localhost:8080 ...` when a person wants the flame graph UI.
+- Benchmark heap profiles default to `inuse_space`, which is near-empty after a benchmark. Use `-sample_index=alloc_space`.
+- Quote profile URLs; an unquoted `?` is a glob character in some shells.
+- Never expose `/debug/pprof` to untrusted networks. Serve it on localhost or an admin-only listener.
+- Mutex and block profiles are empty until enabled with `runtime.SetMutexProfileFraction` and `runtime.SetBlockProfileRate`.
 
-```bash
-go test -run=^$ -bench=BenchmarkFoo \
-  -blockprofile block.prof -mutexprofile mutex.prof ./pkg
-```
-
-Block and mutex profiles are not enabled by default in production. Enable via `runtime.SetBlockProfileRate` and `runtime.SetMutexProfileFraction`.
-
-### Production profiling with net/http/pprof
-
-```go
-import _ "net/http/pprof"
-
-go func() {
-    log.Println(http.ListenAndServe("localhost:6060", nil))
-}()
-```
-
-Bind to localhost or an admin port. Pprof endpoints are sensitive and must not be exposed to untrusted networks. As of Go 1.22, all pprof endpoints require GET requests.
-
-### Execution tracing
-
-Use tracing to diagnose latency, scheduling, and GC timing issues that CPU profiles miss:
-
-```bash
-go test -trace trace.out ./pkg
-go tool trace trace.out
-```
-
-Go 1.25 adds `runtime/trace.FlightRecorder` for lightweight continuous trace capture with on-demand snapshots around slow events.
-
-### Off-CPU profiling with fgprof
-
-Go's built-in CPU profiler only captures on-CPU time. Use `github.com/felixge/fgprof` to capture both on-CPU and off-CPU time (I/O waits, lock contention, sleep) in a single profile.
-
-## Compiler Diagnostics
-
-### Escape analysis
-
-```bash
-go build -gcflags="-m" ./pkg       # basic escape decisions
-go build -gcflags="-m=2" ./pkg     # detailed escape reasoning
-```
-
-### Bounds check elimination
-
-```bash
-go build -gcflags="-d=ssa/check_bce/debug=1" ./pkg
-```
-
-### Assembly output
-
-```bash
-go build -gcflags="-S" ./pkg
-```
-
-gopls also surfaces escape, inlining, and bounds check diagnostics inline in editors that support it.
+For profile modes, diffing, labels, tracing, the flight recorder, leak profiles, and compiler diagnostics, read `references/measurement.md`.
 
 ## Code Review Checklists
+
+Treat each row as a prompt to measure, not a rule to apply blindly.
 
 ### CPU hot path
 
 | Signal | Risk | Action |
 |---|---|---|
-| `fmt.Sprintf` / `fmt.Fprintf` in hot loop | Format parsing + interface boxing per call | Use `strconv` or `strings.Builder` |
-| Reflection (`reflect.*`) in hot path | Orders of magnitude slower than static dispatch | Cache reflected types at init, use type switches, or code-generate |
-| Interface method calls in tight loop | Prevents inlining; measurably slower | Use concrete types; PGO can devirtualize |
-| Bounds checks in tight loop | Branch per access | Hoist a single bounds check before the loop body |
-| `defer` in tiny hot function | Adds inlining cost | Move defer to caller or remove if not needed |
+| `fmt.Sprintf` / `fmt.Fprintf` in hot loop | Format parsing and reflection per call | `strconv.Append*` into a reused buffer, or `strings.Builder` |
+| `regexp.MustCompile` or `template.Parse` inside a function | Recompiled on every call | Compile once at package level |
+| `reflect.*` in hot path | Far slower than static code | Cache per-type work, use type switches, or generate code |
+| Interface method call in tight loop | Indirect call blocks inlining; arguments may escape | Use concrete types; PGO devirtualizes hot call sites |
+| `sort.Slice` / `sort.Sort` | Reflection-based swapper and indirect calls | `slices.Sort` / `slices.SortFunc` |
+| `for _, v := range bigStructs` | Copies each element | Index (`for i := range s`) and use `&s[i]` |
+| Repeated indexing with provable bounds | Bounds check per access | Hoist one check (`_ = s[n-1]`); verify with `check_bce` |
+| `defer` in tiny hot function | Any `defer` makes the function non-inlinable | Only if the profile shows call overhead: unlock explicitly or outline the slow path |
 
 ### Allocations and memory
 
 | Signal | Risk | Action |
 |---|---|---|
-| `s += ...` in loop | Quadratic growth, allocation per iteration | Use `strings.Builder` with `Grow()` |
-| `append` without capacity hint | Repeated growth and copy | `make([]T, 0, expectedSize)` |
-| `make(map[K]V)` without size hint | Rehash/growth overhead | `make(map[K]V, expectedSize)` |
-| Returning `*T` from hot function | Forces local to escape to heap | Return `T` by value when practical |
-| Closure capturing loop variable | Closure allocated per iteration | Pass as function parameter |
-| Storing large values behind `interface{}` | Forces heap boxing | Use concrete types on hot paths |
-| Small subslice of large `[]byte` | Retains entire backing array | Copy to a new, right-sized slice |
-| Per-request buffer/encoder creation | Allocation per request | Pool with `sync.Pool`; reset before `Put()` |
-| `encoding/json` in high-throughput path | Heavy reflection per call | Measure; consider code-gen alternatives |
+| `s += x` in loop | Quadratic copying, allocation per iteration | `strings.Builder` with `Grow` |
+| `append` or `make(map)` without size when size is known | Repeated growth and copying | `make([]T, 0, n)`, `make(map[K]V, n)` |
+| Non-pointer value stored in `any` / interface (`fmt` args, `context.WithValue`, `[]any`) | Boxing usually heap-allocates the value | Concrete types or typed APIs on hot paths |
+| Function returns `*T` or stores pointers to locals | Value escapes to heap unless inlined | Return `T` by value when small; confirm with `-gcflags=-m` |
+| Small subslice or substring of a large buffer kept long-term | Pins the whole backing array | `bytes.Clone`, `slices.Clone`, `strings.Clone` |
+| Per-request buffer, encoder, or scratch struct | Allocation per request | `sync.Pool`; reset before reuse; drop oversized items |
+| `[]*T`, pointer-rich maps, many tiny long-lived objects | GC traces every pointer | `[]T`, integer indices, pointer-free key/value types |
+| `io.ReadAll`, or `json.Decoder.Decode` of one huge document | Whole payload in memory; `Decode` buffers a full value | `io.Copy` for pass-through; decode element by element; bound with `http.MaxBytesReader` |
+| `string(b)` / `[]byte(s)` on hot path | Copy and allocation unless the compiler elides it | Check the elision table in the allocations reference |
+| `time.After` in a hot `select` loop | New timer and channel per iteration | Reuse a `time.Timer` with `Reset`, or use a context deadline |
+| JSON encode/decode dominating a profile | Reflection-driven encoding | Benchmark with real payloads; Go 1.27+ decodes faster; compare alternatives in the I/O reference |
 
 ### Concurrency and contention
 
 | Signal | Risk | Action |
 |---|---|---|
-| Unbounded goroutine creation | Memory exhaustion, downstream overload | Use worker pool with bounded concurrency |
-| Missing context cancellation | Goroutine leak (2-8KB stack each) | Always propagate and check `ctx.Done()` |
-| Hot mutex on fast path | Serializes all goroutines | Shard data, use atomics, or reduce critical section |
-| Channel used as lock | Higher overhead than `sync.Mutex` | Use `sync.Mutex` for mutual exclusion |
-| `sync.RWMutex` under extreme read contention | Atomic overhead on reader count | Shard by goroutine/key |
+| Goroutine per item with no bound | Memory blowup, downstream overload | `errgroup.SetLimit`, semaphore, or worker pool |
+| Send or receive with no exit path (early return, missing `ctx.Done()`) | Goroutine leak: stack plus everything it references | Buffer the channel or select on `ctx.Done()`; find with the `goroutineleak` profile |
+| Hot `sync.Mutex` | Serializes the fast path | Shrink the critical section, shard, or use atomics |
+| `sync.RWMutex` with short read sections on many cores | `RLock` still writes a shared cache line | Shard, or publish snapshots via `atomic.Pointer[T]` |
+| Channel used as lock or counter | Costlier than `sync.Mutex` / `atomic` | Use the dedicated primitive |
+| `sync.Map` as a general-purpose map | Slower than a guarded map outside its niches | Keep for write-once/read-many or disjoint key sets |
+| Fields written by different goroutines adjacent in a struct | False sharing | Separate with `cpu.CacheLinePad` after measuring |
 
-### Data structures
+### I/O
 
 | Signal | Risk | Action |
 |---|---|---|
-| Struct fields ordered randomly | Padding wastes memory | Order fields largest-to-smallest alignment |
-| Concurrent writes to adjacent struct fields | False sharing across cache lines | Pad with `cpu.CacheLinePad` from `golang.org/x/sys/cpu` |
-| Small sorted collection using map | Cache-unfriendly | Sorted slice + binary search for <50 elements |
-| `string([]byte)` in hot path | Allocates and copies | Use `unsafe.String` carefully, or restructure to avoid conversion |
+| `http.Client` / `http.Transport` created per request | No connection reuse | Share one client per configuration |
+| Many concurrent requests to one host on default transport | `MaxIdleConnsPerHost` is 2; connection churn | Clone `http.DefaultTransport` and raise it |
+| Response body not closed, or closed unread before Go 1.27 | Connection leaked or not reused | Always `Close`; drain first on older toolchains |
+| `database/sql` pool left at defaults | 2 idle connections, unlimited open | `SetMaxOpenConns`, `SetMaxIdleConns`, `SetConnMaxLifetime` |
+| Many small writes to a file or socket | Syscall per write | `bufio.Writer` and `Flush` |
+| Manual read/write copy loop | Bypasses `sendfile`/`splice` fast paths | `io.Copy` |
 
-## Runtime Tuning
+For patterns and verified examples behind these rows, read `references/allocations-and-data.md` and `references/concurrency-and-io.md`.
 
-### GC: GOGC and GOMEMLIMIT
+## Runtime and Build Tuning
 
-`GOGC` (default 100) controls GC frequency. Higher values reduce GC CPU cost but increase memory use.
-
-`GOMEMLIMIT` (Go 1.19+) sets a soft memory limit on Go runtime memory. The GC becomes more aggressive as usage approaches the limit.
-
-| Environment | Recommended setting |
+| Knob | Guidance |
 |---|---|
-| Container with fixed memory | `GOMEMLIMIT=<90% of container limit>`, keep `GOGC=100` |
-| Container, minimize GC CPU | `GOGC=off`, `GOMEMLIMIT=<90% of container limit>` |
-| Batch / CLI tool | Usually defaults are fine |
+| `GOMEMLIMIT` | In a container with a fixed memory limit, set it 5-10% below the limit. The runtime does not read the container memory limit itself. |
+| `GOGC` | Default 100. Raise it to trade memory for less GC CPU. Use `GOGC=off` only with `GOMEMLIMIT` and only when the Go process does not share that memory. |
+| `GOMAXPROCS` | Leave unset on Go 1.25+ with `go 1.25` or later in `go.mod`; the runtime follows the cgroup CPU limit. On older setups, set it from the CPU limit. |
+| PGO | Commit a representative production CPU profile as `default.pgo` in the main package directory; `go build` applies it automatically. Typical gain is 2-14%. |
+| `GOAMD64=v3` | Lets the compiler use newer x86-64 instructions when every target CPU supports that level. |
 
-The ballast technique (`var _ = make([]byte, 1<<30)`) is obsolete. Use `GOMEMLIMIT` instead.
+Ballast allocations (`make([]byte, 1<<30)`) are obsolete; use `GOMEMLIMIT`.
 
-Use `GODEBUG=gctrace=1` to print GC diagnostics to stderr.
+For the GC cost model, container CPU details, PGO workflow, inlining, bounds-check elimination, and SIMD, read `references/runtime-and-build.md`.
 
-### GOMAXPROCS
+## Version Gates
 
-Go 1.25+ auto-detects container CPU limits (cgroups). Explicitly setting `GOMAXPROCS` disables auto-adjustment. Third-party libraries like `automaxprocs` are no longer needed on Go 1.25+.
+Minimum Go version for features this skill relies on. Rows marked *go.mod* also need that version in the main module's `go` directive.
 
-Container-aware defaults are gated by the `go` directive in `go.mod`. A module with `go 1.24` will not get the new defaults even when built with Go 1.25+. Set `go 1.25.0` or later in `go.mod` to opt in.
+| Go | Performance-relevant change |
+|---|---|
+| 1.19 | `GOMEMLIMIT` / `debug.SetMemoryLimit` |
+| 1.21 | PGO on by default via `default.pgo`; `slices`, `maps`, `clear` |
+| 1.22 | Per-iteration loop variables (*go.mod*); PGO devirtualizes more calls |
+| 1.23 | `unique` package; unreferenced timers and tickers are collected without `Stop` (*go.mod*) |
+| 1.24 | `testing.B.Loop`; Swiss-table maps; faster `sync.Map`; `weak`; `runtime.AddCleanup`; `#cgo noescape` / `nocallback` |
+| 1.25 | Container-aware `GOMAXPROCS` (*go.mod*); `trace.FlightRecorder`; slice backing stores stack-allocated more often |
+| 1.26 | Green Tea GC by default; `b.Loop` inlining fix; cgo calls ~30% cheaper; faster `io.ReadAll`; `simd/archsimd` experiment (amd64) |
+| 1.27 | `goroutineleak` profile; `encoding/json` rebuilt on `encoding/json/v2` (faster decode); HTTP/1 `Body.Close` drains small unread bodies; cheaper small allocations |
 
-To disable container-aware defaults for troubleshooting:
-
-```bash
-GODEBUG=containermaxprocs=0,updatemaxprocs=0 ./myapp
-```
-
-Verify the effective value at runtime with `runtime.GOMAXPROCS(0)`.
-
-### Profile-Guided Optimization (PGO)
-
-PGO improves performance 2-14% by feeding production CPU profiles back to the compiler.
-
-1. Collect a CPU profile under representative load.
-2. Save as `default.pgo` in the main package directory.
-3. Rebuild. The compiler uses it automatically.
-
-PGO enables more aggressive inlining of hot functions and devirtualization of interface calls.
-
-## Recent Go Performance Features
-
-| Version | Feature | Impact |
-|---|---|---|
-| Go 1.21 | PGO GA | 2-14% improvement from production profiles |
-| Go 1.23 | `unique` package | String interning with GC-aware cleanup; pointer-fast equality |
-| Go 1.24 | Swiss Tables maps | Significantly faster map ops and lower memory in microbenchmarks |
-| Go 1.24 | `sync.Map` rewrite | Disjoint key modifications contend far less |
-| Go 1.24 | `weak.Pointer[T]` | Weak references for caches; GC-friendly |
-| Go 1.24 | `runtime.AddCleanup` | Replaces `SetFinalizer`; faster, handles cycles |
-| Go 1.24 | `testing.B.Loop()` | Correct benchmark iteration; prevents dead-code elimination |
-| Go 1.25 | Container-aware GOMAXPROCS | Auto-detects cgroup CPU limits |
-| Go 1.25 | Flight recorder | Continuous trace capture with on-demand snapshots |
-| Go 1.25 | Green Tea GC (experimental) | Reduced GC overhead; scans memory in 8 KiB spans |
-| Go 1.26 | Green Tea GC (default) | Now enabled by default; opt-out via `GOEXPERIMENT=nogreenteagc` |
-| Go 1.26 | ~30% faster cgo calls | Reduced baseline cgo overhead; no code changes needed |
-| Go 1.26 | Goroutine leak profile (experimental) | `GOEXPERIMENT=goroutineleakprofile`; zero overhead when not collecting |
-| Go 1.26 | `testing.B.Loop()` inlining fix | Loop bodies now properly inlined; fixes unexpected allocations |
-
-For detailed code examples, version-specific patterns, and deeper explanations of each topic, read `references/reference.md`.
+For toolchains newer than this table, read `https://go.dev/doc/go1.N` release notes instead of assuming. Details and experiment flags are in `references/runtime-and-build.md`.
 
 ## Reference Files
 
 | File | Contents | Load when |
 |---|---|---|
-| `references/reference.md` | Detailed code patterns for allocation optimization, struct layout, HTTP client tuning, GC configuration, PGO workflow, sync.Pool usage, and Go version-specific features | Needing implementation examples, quantitative guidance, or version-specific details beyond the checklists above |
+| `references/measurement.md` | Benchmark design, `benchstat`, pprof modes and diffing, profiler labels, mutex/block profiles, execution traces, flight recorder, goroutine leak profile, fgprof, compiler diagnostics | Writing benchmarks, collecting or reading any profile or trace, or checking escape/inlining/bounds-check decisions |
+| `references/allocations-and-data.md` | Escape analysis, slices, strings and byte conversions, `sync.Pool`, interface boxing, maps, struct layout, false sharing, GC-friendly data layout | The bottleneck is allocation rate, GC cost, or memory footprint |
+| `references/concurrency-and-io.md` | Bounded concurrency, goroutine leaks, contention strategies, atomics, `sync.Map`, timers, HTTP client and `database/sql` pools, buffered I/O, JSON | The bottleneck is contention, goroutine growth, network/disk I/O, or serialization |
+| `references/runtime-and-build.md` | `GOGC` / `GOMEMLIMIT` model, GC diagnostics, Green Tea GC, huge pages, container `GOMAXPROCS`, PGO workflow, inlining, bounds-check elimination, compiler directives, `GOAMD64`, SIMD, cgo | Tuning GC or container settings, setting up PGO, or doing compiler-level optimization |

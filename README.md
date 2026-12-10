@@ -19,7 +19,7 @@
 | `go-performance` | Guides writing high-performance Go code and conducting performance-focused code reviews. |
 | `go-protobuf` | Guides writing production-ready Protocol Buffer definitions and Go protobuf code using [google.golang.org/protobuf](https://pkg.go.dev/google.golang.org/protobuf). Covers proto3 schema design, gRPC services, JSON/XML interop, NATS messaging, and OpenAPI documentation. |
 | `go-security` | Guides secure Go coding practices and security reviews. |
-| `go-web-service-stigs` | Guides DISA STIG compliance for custom Go web services using the ASD STIG, Web Server SRG, and API STIG V1R1. |
+| `go-web-service-stigs` | Guides evidence-based DISA compliance reviews for custom Go web services using the ASD STIG, Web Server SRG, and API SRG. |
 | `podman-rpms` | Guides building RPMs that deploy containers with rootless [Podman](https://github.com/containers/podman) and [Quadlet](https://github.com/containers/podman/tree/main/pkg/systemd/quadlet) on RHEL 8/9/10, including air-gapped image delivery and Podman 4.x/5.x compatibility. |
 | `postgres-rls` | Guides [PostgreSQL](https://www.postgresql.org/docs/current/ddl-rowsecurity.html) row-level security (RLS) policy design, implementation, review, debugging, and performance optimization, including USING/WITH CHECK semantics, claim-based access control, security_invoker views, and indexing strategies. |
 | `react-mui` | Guides building React UIs with [Material UI](https://github.com/mui/material-ui) (MUI), covering component APIs, theming, styling, and version migration. |
